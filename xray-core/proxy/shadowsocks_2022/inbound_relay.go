@@ -2,6 +2,7 @@ package shadowsocks_2022
 
 import (
 	"context"
+	"sync"
 	"strconv"
 	"strings"
 
@@ -36,6 +37,8 @@ type RelayInbound struct {
 	networks     []net.Network
 	destinations []*RelayDestination
 	service      *shadowaead_2022.RelayService[int]
+	udpConns     sync.Map
+	udpErrLog    udpErrorLogLimiter
 }
 
 func NewRelayServer(ctx context.Context, config *RelayServerConfig) (*RelayInbound, error) {
@@ -92,7 +95,7 @@ func (i *RelayInbound) Process(ctx context.Context, network net.Network, connect
 
 	var metadata M.Metadata
 	if inbound.Source.IsValid() {
-		metadata.Source = M.ParseSocksaddr(inbound.Source.NetAddr())
+		metadata.Source = normalizeUDPAddr(M.ParseSocksaddr(inbound.Source.NetAddr()))
 	}
 
 	ctx = session.ContextWithDispatcher(ctx, dispatcher)
@@ -100,22 +103,32 @@ func (i *RelayInbound) Process(ctx context.Context, network net.Network, connect
 	if network == net.Network_TCP {
 		return singbridge.ReturnError(i.service.NewConnection(ctx, connection, metadata))
 	} else {
+		if metadata.Source.IsValid() {
+			entry := &udpConnEntry{conn: connection}
+			i.udpConns.Store(metadata.Source, entry)
+			defer i.udpConns.CompareAndDelete(metadata.Source, entry)
+		}
 		reader := buf.NewReader(connection)
-		pc := &natPacketConn{connection}
+		pc := &natPacketConn{Conn: connection, initialAddr: metadata.Source, conns: &i.udpConns}
+		pktCtx := context.WithoutCancel(ctx)
 		for {
 			mb, err := reader.ReadMultiBuffer()
 			if err != nil {
 				buf.ReleaseMulti(mb)
 				return singbridge.ReturnError(err)
 			}
-			for _, buffer := range mb {
+			for idx, buffer := range mb {
 				packet := B.As(buffer.Bytes()).ToOwned()
 				buffer.Release()
-				err = i.service.NewPacket(ctx, pc, packet, metadata)
+				err = i.service.NewPacket(pktCtx, pc, packet, metadata)
 				if err != nil {
 					packet.Release()
-					buf.ReleaseMulti(mb)
-					return err
+					if isFatalUDPPacketError(err) {
+						buf.ReleaseMulti(mb[idx+1:])
+						return singbridge.ReturnError(err)
+					}
+					i.udpErrLog.Log(ctx, err, i.NewError)
+					continue
 				}
 			}
 		}

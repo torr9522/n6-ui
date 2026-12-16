@@ -6,23 +6,46 @@ import (
 	"net"
 	"time"
 
-	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/transport"
 )
 
+const (
+	tcpConnIdleTimeout      = 300 * time.Second
+	tcpHalfCloseGracePeriod = 5 * time.Second
+)
+
 func CopyConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn) error {
-	conn := &PipeConnWrapper{
-		W:    link.Writer,
-		Conn: inboundConn,
+	ctx, cancel := context.WithCancel(ctx)
+	timer := signal.CancelAfterInactivity(ctx, cancel, tcpConnIdleTimeout)
+	defer func() {
+		_ = serverConn.Close()
+		common.Interrupt(link.Reader)
+		_ = common.Close(link.Writer)
+		timer.SetTimeout(0)
+		cancel()
+	}()
+
+	linkToConn := func() error {
+		defer timer.SetTimeout(tcpHalfCloseGracePeriod)
+		if err := buf.Copy(link.Reader, buf.NewWriter(serverConn), buf.UpdateActivity(timer)); err != nil {
+			return err
+		}
+		_ = N.CloseWrite(serverConn)
+		return nil
 	}
-	if ir, ok := link.Reader.(io.Reader); ok {
-		conn.R = ir
-	} else {
-		conn.R = &buf.BufferedReader{Reader: link.Reader}
+
+	connToLink := func() error {
+		defer timer.SetTimeout(tcpHalfCloseGracePeriod)
+		return buf.Copy(buf.NewReader(serverConn), link.Writer, buf.UpdateActivity(timer))
 	}
-	return ReturnError(bufio.CopyConn(ctx, conn, serverConn))
+
+	connToLinkAndCloseWriter := task.OnSuccess(connToLink, task.Close(link.Writer))
+	return ReturnError(task.Run(ctx, linkToConn, connToLinkAndCloseWriter))
 }
 
 type PipeConnWrapper struct {
@@ -32,11 +55,19 @@ type PipeConnWrapper struct {
 }
 
 func (w *PipeConnWrapper) Close() error {
+	common.Interrupt(w.R)
+	return common.Close(w.W)
+}
+
+func (w *PipeConnWrapper) CloseWrite() error {
+	return common.Close(w.W)
+}
+
+func (w *PipeConnWrapper) CloseRead() error {
+	common.Interrupt(w.R)
 	return nil
 }
 
-// This Read implemented a timeout to avoid goroutine leak.
-// as a temporarily solution
 func (w *PipeConnWrapper) Read(b []byte) (n int, err error) {
 	type readResult struct {
 		n   int
@@ -47,10 +78,12 @@ func (w *PipeConnWrapper) Read(b []byte) (n int, err error) {
 		n, err := w.R.Read(b)
 		c <- readResult{n: n, err: err}
 	}()
+	timer := time.NewTimer(tcpConnIdleTimeout)
+	defer timer.Stop()
 	select {
 	case result := <-c:
 		return result.n, result.err
-	case <-time.After(300 * time.Second):
+	case <-timer.C:
 		common.Close(w.R)
 		common.Interrupt(w.R)
 		return 0, buf.ErrReadTimeout

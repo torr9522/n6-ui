@@ -2,6 +2,8 @@ package singbridge
 
 import (
 	"context"
+	"io"
+	"sync"
 	"time"
 
 	B "github.com/sagernet/sing/common/buf"
@@ -28,31 +30,44 @@ type PacketConnWrapper struct {
 	buf.Writer
 	net.Conn
 	Dest   net.Destination
+	mu     sync.Mutex
 	cached buf.MultiBuffer
+	closed bool
 }
 
-// This ReadPacket implemented a timeout to avoid goroutine leak like PipeConnWrapper.Read()
-// as a temporarily solution
+func (w *PacketConnWrapper) popCached(buffer *B.Buffer) (M.Socksaddr, bool, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return M.Socksaddr{}, false, true
+	}
+	if w.cached == nil {
+		return M.Socksaddr{}, false, false
+	}
+	mb, bb := buf.SplitFirst(w.cached)
+	if bb == nil {
+		w.cached = nil
+		return M.Socksaddr{}, false, false
+	}
+	buffer.Write(bb.Bytes())
+	w.cached = mb
+	var destination net.Destination
+	if bb.UDP != nil {
+		destination = *bb.UDP
+	} else {
+		destination = w.Dest
+	}
+	bb.Release()
+	return ToSocksaddr(destination), true, false
+}
+
 func (w *PacketConnWrapper) ReadPacket(buffer *B.Buffer) (M.Socksaddr, error) {
-	if w.cached != nil {
-		mb, bb := buf.SplitFirst(w.cached)
-		if bb == nil {
-			w.cached = nil
-		} else {
-			buffer.Write(bb.Bytes())
-			w.cached = mb
-			var destination net.Destination
-			if bb.UDP != nil {
-				destination = *bb.UDP
-			} else {
-				destination = w.Dest
-			}
-			bb.Release()
-			return ToSocksaddr(destination), nil
-		}
+	if addr, ok, closed := w.popCached(buffer); closed {
+		return M.Socksaddr{}, io.EOF
+	} else if ok {
+		return addr, nil
 	}
 
-	// timeout
 	type readResult struct {
 		mb  buf.MultiBuffer
 		err error
@@ -63,8 +78,10 @@ func (w *PacketConnWrapper) ReadPacket(buffer *B.Buffer) (M.Socksaddr, error) {
 		c <- readResult{mb: mb, err: err}
 	}()
 	var mb buf.MultiBuffer
+	timer := time.NewTimer(60 * time.Second)
+	defer timer.Stop()
 	select {
-	case <-time.After(60 * time.Second):
+	case <-timer.C:
 		common.Close(w.Reader)
 		common.Interrupt(w.Reader)
 		return M.Socksaddr{}, buf.ErrReadTimeout
@@ -77,19 +94,27 @@ func (w *PacketConnWrapper) ReadPacket(buffer *B.Buffer) (M.Socksaddr, error) {
 
 	nb, bb := buf.SplitFirst(mb)
 	if bb == nil {
+		buf.ReleaseMulti(nb)
 		return M.Socksaddr{}, nil
-	} else {
-		buffer.Write(bb.Bytes())
-		w.cached = nb
-		var destination net.Destination
-		if bb.UDP != nil {
-			destination = *bb.UDP
-		} else {
-			destination = w.Dest
-		}
-		bb.Release()
-		return ToSocksaddr(destination), nil
 	}
+	buffer.Write(bb.Bytes())
+	var destination net.Destination
+	if bb.UDP != nil {
+		destination = *bb.UDP
+	} else {
+		destination = w.Dest
+	}
+	bb.Release()
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		buf.ReleaseMulti(nb)
+		return M.Socksaddr{}, io.EOF
+	}
+	w.cached = nb
+	w.mu.Unlock()
+	return ToSocksaddr(destination), nil
 }
 
 func (w *PacketConnWrapper) WritePacket(buffer *B.Buffer, destination M.Socksaddr) error {
@@ -101,6 +126,12 @@ func (w *PacketConnWrapper) WritePacket(buffer *B.Buffer, destination M.Socksadd
 }
 
 func (w *PacketConnWrapper) Close() error {
-	buf.ReleaseMulti(w.cached)
-	return nil
+	w.mu.Lock()
+	w.closed = true
+	cached := w.cached
+	w.cached = nil
+	w.mu.Unlock()
+	buf.ReleaseMulti(cached)
+	common.Interrupt(w.Reader)
+	return common.Close(w.Writer)
 }

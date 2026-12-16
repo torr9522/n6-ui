@@ -7,16 +7,16 @@ plain='\033[0m'
 
 cur_dir=$(pwd)
 INSTALL_SCRIPT_DIR=""
-XUI_RAW_BASE="${XUI_RAW_BASE:-https://raw.githubusercontent.com/torr9522/n6-ui/v0.1.0}"
+XUI_RAW_BASE="${XUI_RAW_BASE:-https://raw.githubusercontent.com/torr9522/n6-ui/v0.1.1}"
 XUI_REPO_URL="${XUI_REPO_URL:-https://github.com/torr9522/n6-ui.git}"
 XUI_REPO_BRANCH="${XUI_REPO_BRANCH:-main}"
 INSTALL_MODE="${INSTALL_MODE:-source}"
-XUI_RELEASE_TAG="${XUI_RELEASE_TAG:-v0.1.0}"
+XUI_RELEASE_TAG="${XUI_RELEASE_TAG:-v0.1.1}"
 XUI_RELEASES_BASE="${XUI_RELEASES_BASE:-${XUI_RELEASES_RAW_BASE:-https://github.com/torr9522/n6-ui/releases/download/${XUI_RELEASE_TAG}}}"
-XUI_RUNTIME_RELEASE_TAG="${XUI_RUNTIME_RELEASE_TAG:-n6-runtime-26.5.3-amd64}"
+XUI_RUNTIME_RELEASE_TAG="${XUI_RUNTIME_RELEASE_TAG:-v0.1.1}"
 XUI_RUNTIME_RELEASES_BASE="${XUI_RUNTIME_RELEASES_BASE:-https://github.com/torr9522/n6-ui/releases/download/${XUI_RUNTIME_RELEASE_TAG}}"
 XUI_XRAY_VERSION="${XUI_XRAY_VERSION:-26.5.3}"
-XUI_XRAY_SHA256="${XUI_XRAY_SHA256:-128f9c34811ee74b3770eef7010d011e3946e85dfab28f2ed1804e380461b05e}"
+XUI_XRAY_SHA256="${XUI_XRAY_SHA256:-a73db60b5ba3a52629368f1f25f16717381901dc2a376a048bb736a79ed63714}"
 
 resolve_install_script_dir() {
     local script_source="${BASH_SOURCE[0]:-$0}"
