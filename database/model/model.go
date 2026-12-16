@@ -36,7 +36,7 @@ type Inbound struct {
 	Enable     bool   `json:"enable" form:"enable"`
 	ExpiryTime int64  `json:"expiryTime" form:"expiryTime"`
 	IPLimit    int    `json:"ipLimit" form:"ipLimit" gorm:"default:0"`
-	IPTimeout  int    `json:"ipTimeout" form:"ipTimeout" gorm:"default:5"`
+	IPTimeout  int    `json:"ipTimeout" form:"ipTimeout" gorm:"default:0"`
 	PortRate   string `json:"portRate" form:"portRate" gorm:"default:''"`
 	IPRate     string `json:"ipRate" form:"ipRate" gorm:"default:''"`
 

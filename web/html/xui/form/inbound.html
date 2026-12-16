@@ -41,54 +41,6 @@
     </a-form-item>
     <a-form-item>
         <span slot="label">
-            IP 限制
-            <a-tooltip>
-                <template slot="title">
-                    0 表示不限制，1 表示仅允许一个源 IP
-                </template>
-                <a-icon type="question-circle" theme="filled"></a-icon>
-            </a-tooltip>
-        </span>
-        <a-input-number v-model="dbInbound.ipLimit" :min="0" :max="500"></a-input-number>
-    </a-form-item>
-    <a-form-item>
-        <span slot="label">
-            超额封禁(分钟)
-            <a-tooltip>
-                <template slot="title">
-                    超过 IP 限制后，端口封禁 N 分钟后自动恢复
-                </template>
-                <a-icon type="question-circle" theme="filled"></a-icon>
-            </a-tooltip>
-        </span>
-        <a-input-number v-model="dbInbound._ipTimeout" :min="1" :max="1440"></a-input-number>
-    </a-form-item>
-    <a-form-item>
-        <span slot="label">
-            Port 速率
-            <a-tooltip>
-                <template slot="title">
-                    格式: 50mbit（Mb） / 500kbps（Kb） / 10mbyte（MB）
-                </template>
-                <a-icon type="question-circle" theme="filled"></a-icon>
-            </a-tooltip>
-        </span>
-        <a-input v-model.trim="dbInbound._portRate" style="width: 160px;" placeholder="50 / 500kbps / 10mbyte"></a-input>
-    </a-form-item>
-    <a-form-item>
-        <span slot="label">
-            IP 速率
-            <a-tooltip>
-                <template slot="title">
-                    格式: 50mbit（Mb） / 500kbps（Kb） / 10mbyte（MB）
-                </template>
-                <a-icon type="question-circle" theme="filled"></a-icon>
-            </a-tooltip>
-        </span>
-        <a-input v-model.trim="dbInbound._ipRate" style="width: 160px;" placeholder="5 / 200kbps / 1mbyte"></a-input>
-    </a-form-item>
-    <a-form-item>
-        <span slot="label">
             到期时间
             <a-tooltip>
                 <template slot="title">

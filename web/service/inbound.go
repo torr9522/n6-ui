@@ -10,7 +10,6 @@ import (
 	ssservice "github.com/torr9522/n6-ui/web/service/shadowsocks"
 	"github.com/torr9522/n6-ui/xray"
 	"gorm.io/gorm"
-	"regexp"
 	"strings"
 	"time"
 )
@@ -43,50 +42,11 @@ type shadowsocksInboundSettings struct {
 	Clients  json.RawMessage `json:"clients,omitempty"`
 }
 
-var rateLimitRegexp = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)(kbit|mbit|gbit|kbps|mbps|gbps|kbyte(?:/s)?|mbyte(?:/s)?|gbyte(?:/s)?)?$`)
-
-func normalizeRate(rate string) string {
-	rate = strings.TrimSpace(strings.ToLower(rate))
-	rate = strings.ReplaceAll(rate, " ", "")
-	if rate == "" {
-		return ""
-	}
-
-	matches := rateLimitRegexp.FindStringSubmatch(rate)
-	if len(matches) == 0 {
-		return rate
-	}
-
-	unit := matches[2]
-	if unit == "" {
-		unit = "mbit"
-	}
-	switch unit {
-	case "kbyte", "mbyte", "gbyte":
-		unit += "/s"
-	}
-
-	return matches[1] + unit
-}
-
-func (s *InboundService) normalizeLimit(inbound *model.Inbound) {
-	if inbound.IPLimit < 0 {
-		inbound.IPLimit = 0
-	}
-	if inbound.IPTimeout <= 0 {
-		inbound.IPTimeout = 5
-	}
-	if inbound.IPTimeout > 1440 {
-		inbound.IPTimeout = 1440
-	}
-	inbound.PortRate = normalizeRate(inbound.PortRate)
-	inbound.IPRate = normalizeRate(inbound.IPRate)
-	if inbound.PortRate != "" && !rateLimitRegexp.MatchString(inbound.PortRate) {
-		inbound.PortRate = ""
-	}
-	if inbound.IPRate != "" && !rateLimitRegexp.MatchString(inbound.IPRate) {
-		inbound.IPRate = ""
-	}
+func (s *InboundService) clearDeprecatedFirewallLimits(inbound *model.Inbound) {
+	inbound.IPLimit = 0
+	inbound.IPTimeout = 0
+	inbound.PortRate = ""
+	inbound.IPRate = ""
 }
 
 func (s *InboundService) normalizeProtocolSettings(inbound *model.Inbound) {
@@ -343,7 +303,7 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) error {
 	if err := s.validateProtocolSettings(inbound); err != nil {
 		return err
 	}
-	s.normalizeLimit(inbound)
+	s.clearDeprecatedFirewallLimits(inbound)
 	s.normalizeProtocolSettings(inbound)
 	exist, err := s.checkPortExist(inbound.Port, 0)
 	if err != nil {
@@ -361,7 +321,7 @@ func (s *InboundService) AddInbounds(inbounds []*model.Inbound) error {
 		if err := s.validateProtocolSettings(inbound); err != nil {
 			return err
 		}
-		s.normalizeLimit(inbound)
+		s.clearDeprecatedFirewallLimits(inbound)
 		s.normalizeProtocolSettings(inbound)
 		exist, err := s.checkPortExist(inbound.Port, 0)
 		if err != nil {
@@ -476,7 +436,7 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) error {
 	if err := s.validateProtocolSettings(inbound); err != nil {
 		return err
 	}
-	s.normalizeLimit(inbound)
+	s.clearDeprecatedFirewallLimits(inbound)
 	s.normalizeProtocolSettings(inbound)
 	exist, err := s.checkPortExist(inbound.Port, inbound.Id)
 	if err != nil {

@@ -160,7 +160,17 @@ uninstall() {
     fi
     systemctl stop x-ui
     systemctl disable x-ui
+    systemctl disable --now xui-portlimit-sync.timer 2>/dev/null || true
+    systemctl stop xui-portlimit-sync.service 2>/dev/null || true
     rm /etc/systemd/system/x-ui.service -f
+    rm /etc/systemd/system/xui-portlimit-sync.service -f
+    rm /etc/systemd/system/xui-portlimit-sync.timer -f
+    rm /usr/local/bin/xui-portlimit-sync.sh -f
+    rm /var/lib/xui-portlimit -rf
+    rm /etc/systemd/system/x-ui.service.d/10-iptables-shim.conf -f
+    if command -v nft >/dev/null 2>&1 && nft list table inet xui_auto_portlimit >/dev/null 2>&1; then
+        nft delete table inet xui_auto_portlimit
+    fi
     systemctl daemon-reload
     systemctl reset-failed
     rm /etc/x-ui/ -rf

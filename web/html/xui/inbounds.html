@@ -45,10 +45,6 @@
                     <a-card hoverable>
                         <div slot="title">
                             <a-button type="primary" icon="plus" @click="openAddInbound"></a-button>
-                            <a-button style="margin-left: 8px;" icon="reload" @click="syncPortLimit"></a-button>
-                            <a-button style="margin-left: 8px;" icon="profile" @click="showPortLimitStatus"></a-button>
-                            <a-button style="margin-left: 8px;" icon="file-text" @click="showPortLimitLogs"></a-button>
-                            <a-button style="margin-left: 8px;" icon="bug" @click="showPortLimitDiag"></a-button>
                             <a-button style="margin-left: 8px;" icon="upload" @click="openImportInboundModal">导入节点</a-button>
                             <a-button style="margin-left: 8px;" icon="global" @click="openShareAddressModal">分享地址管理</a-button>
                         </div>
@@ -118,24 +114,6 @@
                                     </a-tag>
                                 </template>
                                 <a-tag v-else color="green">永不过期</a-tag>
-                            </template>
-                            <template slot="ipLimit" slot-scope="text, dbInbound">
-                                <template v-if="dbInbound.ipLimit > 0">
-                                    <a-tag color="orange">[[ dbInbound.ipLimit ]] IP</a-tag>
-                                    <a-tag color="red">[[ dbInbound._ipTimeout ]]m</a-tag>
-                                </template>
-                                <a-tag v-else color="green">off</a-tag>
-                            </template>
-                            <template slot="rateLimit" slot-scope="text, dbInbound">
-                                <template v-if="dbInbound._portRate">
-                                    <a-tag color="purple">P:[[ dbInbound._portRate ]]</a-tag>
-                                </template>
-                                <template v-if="dbInbound._ipRate">
-                                    <a-tag color="geekblue">IP:[[ dbInbound._ipRate ]]</a-tag>
-                                </template>
-                                <template v-if="!dbInbound._portRate && !dbInbound._ipRate">
-                                    <a-tag color="green">off</a-tag>
-                                </template>
                             </template>
                         </a-table>
                     </a-card>
@@ -264,16 +242,6 @@
         align: 'center',
         width: 60,
         scopedSlots: { customRender: 'stream' },
-    }, {
-        title: "IP 限制",
-        align: 'center',
-        width: 80,
-        scopedSlots: { customRender: 'ipLimit' },
-    }, {
-        title: "限速",
-        align: 'center',
-        width: 120,
-        scopedSlots: { customRender: 'rateLimit' },
     }, {
         title: "到期时间",
         align: 'center',
@@ -542,10 +510,6 @@
                     remark: dbInbound.remark,
                     enable: dbInbound.enable,
                     expiryTime: dbInbound.expiryTime,
-                    ipLimit: dbInbound.ipLimit,
-                    ipTimeout: dbInbound._ipTimeout,
-                    portRate: dbInbound._portRate,
-                    ipRate: dbInbound._ipRate,
 
                     listen: inbound.listen,
                     port: inbound.port,
@@ -645,34 +609,6 @@
                 if (msg.success) {
                     await this.getDBInbounds();
                 }
-            },
-            async syncPortLimit() {
-                const msg = await HttpUtil.post('/xui/inbound/portlimit/sync');
-                if (!msg.success) {
-                    return;
-                }
-                textModal.show("端口限制同步", msg.obj || "");
-            },
-            async showPortLimitLogs() {
-                const msg = await HttpUtil.post('/xui/inbound/portlimit/logs');
-                if (!msg.success) {
-                    return;
-                }
-                textModal.show("端口限制日志", msg.obj || "");
-            },
-            async showPortLimitStatus() {
-                const msg = await HttpUtil.post('/xui/inbound/portlimit/status');
-                if (!msg.success) {
-                    return;
-                }
-                textModal.show("端口限制状态", msg.obj || "");
-            },
-            async showPortLimitDiag() {
-                const msg = await HttpUtil.post('/xui/inbound/portlimit/diag');
-                if (!msg.success) {
-                    return;
-                }
-                textModal.show("端口限制诊断", msg.obj || "");
             },
         },
         watch: {

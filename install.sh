@@ -254,10 +254,10 @@ fi
 
 install_base() {
     if [[ x"${release}" == x"centos" ]]; then
-        yum install wget curl tar jq nftables sqlite python3 unzip logrotate git -y || error_exit "基础依赖安装失败。"
+        yum install wget curl tar jq sqlite python3 unzip logrotate git -y || error_exit "基础依赖安装失败。"
     else
         apt-get update || error_exit "apt-get update 失败。"
-        DEBIAN_FRONTEND=noninteractive apt-get install -y wget curl tar jq nftables sqlite3 python3 unzip logrotate git ca-certificates || error_exit "基础依赖安装失败。"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y wget curl tar jq sqlite3 python3 unzip logrotate git ca-certificates || error_exit "基础依赖安装失败。"
     fi
 }
 
@@ -340,24 +340,6 @@ ensure_xui_binary_compatible() {
     fi
 }
 
-ensure_firewall_ready() {
-    if ! command -v nft >/dev/null 2>&1; then
-        echo -e "${yellow}未检测到 nftables，正在自动安装...${plain}"
-        if [[ x"${release}" == x"centos" ]]; then
-            yum install nftables -y || error_exit "nftables 安装失败。"
-        else
-            apt-get update || error_exit "apt-get update 失败。"
-            DEBIAN_FRONTEND=noninteractive apt-get install -y nftables || error_exit "nftables 安装失败。"
-        fi
-    fi
-    if command -v modprobe >/dev/null 2>&1; then
-        modprobe nf_tables >/dev/null 2>&1 || true
-    fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files | grep -q '^nftables\.service'; then
-        systemctl enable --now nftables >/dev/null 2>&1 || true
-    fi
-}
-
 install_iptables_shim() {
     mkdir -p /usr/local/x-ui/shims
 
@@ -400,36 +382,24 @@ Environment=PATH=/usr/local/x-ui/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:
 EOF
 }
 
-install_portlimit_sync() {
-    local base_url="${XUI_PORTLIMIT_BASE_URL:-${XUI_RAW_BASE}}"
-    local script_dir="${INSTALL_SCRIPT_DIR}"
-
-    if ! copy_or_download "${script_dir}/xui-portlimit-sync.sh" "/usr/local/x-ui/xui-portlimit-sync.sh" "/usr/local/bin/xui-portlimit-sync.sh" "${base_url}/xui-portlimit-sync.sh"; then
-        echo -e "${red}安装 xui-portlimit-sync.sh 失败${plain}"
-        return 1
+cleanup_legacy_portlimit() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now xui-portlimit-sync.timer >/dev/null 2>&1 || true
+        systemctl stop xui-portlimit-sync.service >/dev/null 2>&1 || true
     fi
-
-    if ! copy_or_download "${script_dir}/xui-portlimit-sync.service" "/usr/local/x-ui/xui-portlimit-sync.service" "/etc/systemd/system/xui-portlimit-sync.service" "${base_url}/xui-portlimit-sync.service"; then
-        echo -e "${red}安装 xui-portlimit-sync.service 失败${plain}"
-        return 1
-    fi
-
-    if ! copy_or_download "${script_dir}/xui-portlimit-sync.timer" "/usr/local/x-ui/xui-portlimit-sync.timer" "/etc/systemd/system/xui-portlimit-sync.timer" "${base_url}/xui-portlimit-sync.timer"; then
-        echo -e "${red}安装 xui-portlimit-sync.timer 失败${plain}"
-        return 1
-    fi
-
+    rm -f /etc/systemd/system/xui-portlimit-sync.service
+    rm -f /etc/systemd/system/xui-portlimit-sync.timer
     rm -f /etc/systemd/system/xui-portlimit-sync.time
-    chmod +x /usr/local/bin/xui-portlimit-sync.sh
-    if ! systemctl daemon-reload; then
-        echo -e "${red}systemd 重新加载失败${plain}"
-        return 1
+    rm -f /usr/local/bin/xui-portlimit-sync.sh
+    rm -rf /var/lib/xui-portlimit
+    rm -f /run/xui-portlimit-sync.lock
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed xui-portlimit-sync.service xui-portlimit-sync.timer >/dev/null 2>&1 || true
     fi
-    if ! systemctl enable --now xui-portlimit-sync.timer; then
-        echo -e "${red}启用 xui-portlimit-sync.timer 失败${plain}"
-        return 1
+    if command -v nft >/dev/null 2>&1 && nft list table inet xui_auto_portlimit >/dev/null 2>&1; then
+        nft delete table inet xui_auto_portlimit >/dev/null 2>&1 || true
     fi
-    XUI_PORTLIMIT_FORCE_REBUILD=1 systemctl start xui-portlimit-sync.service || true
 }
 
 install_access_logrotate() {
@@ -659,9 +629,7 @@ install_x-ui() {
     install_iptables_shim
     systemctl daemon-reload || error_exit "systemd 重新加载失败。"
     systemctl restart x-ui || error_exit "x-ui 重启失败，请检查 journalctl -u x-ui -n 50 --no-pager。"
-    if ! install_portlimit_sync; then
-        warn_msg "xui-portlimit-sync 安装失败，不影响面板启动，可稍后手动重试。"
-    fi
+    cleanup_legacy_portlimit
     install_access_logrotate
 
     # ── 安装完成，展示面板信息 ─────────────────────────────────────────────────
@@ -702,5 +670,4 @@ install_x-ui() {
 
 echo -e "${green}开始安装依赖...${plain}"
 install_base
-ensure_firewall_ready
 install_x-ui "$@"

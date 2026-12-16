@@ -68,10 +68,6 @@ class DBInbound {
         this.remark = "";
         this.enable = true;
         this.expiryTime = 0;
-        this.ipLimit = 0;
-        this.ipTimeout = 5;
-        this.portRate = "";
-        this.ipRate = "";
 
         this.listen = "";
         this.port = 0;
@@ -154,36 +150,6 @@ class DBInbound {
         }
     }
 
-    get _ipTimeout() {
-        if (!this.ipTimeout || this.ipTimeout <= 0) {
-            return 5;
-        }
-        return this.ipTimeout;
-    }
-
-    set _ipTimeout(v) {
-        if (!v || v <= 0) {
-            this.ipTimeout = 5;
-        } else {
-            this.ipTimeout = parseInt(v);
-        }
-    }
-
-    get _portRate() {
-        return this.portRate || "";
-    }
-
-    set _portRate(v) {
-        this.portRate = (v || "").trim().toLowerCase();
-    }
-
-    get _ipRate() {
-        return this.ipRate || "";
-    }
-
-    set _ipRate(v) {
-        this.ipRate = (v || "").trim().toLowerCase();
-    }
 
     get isExpiry() {
         return this.expiryTime < new Date().getTime();

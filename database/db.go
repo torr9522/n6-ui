@@ -41,18 +41,6 @@ func initInbound() error {
 	if err != nil {
 		return err
 	}
-	if err = db.Exec("UPDATE inbounds SET ip_limit = 0 WHERE ip_limit IS NULL").Error; err != nil {
-		return err
-	}
-	if err = db.Exec("UPDATE inbounds SET ip_timeout = 5 WHERE ip_timeout IS NULL OR ip_timeout <= 0").Error; err != nil {
-		return err
-	}
-	if err = db.Exec("UPDATE inbounds SET port_rate = '' WHERE port_rate IS NULL").Error; err != nil {
-		return err
-	}
-	if err = db.Exec("UPDATE inbounds SET ip_rate = '' WHERE ip_rate IS NULL").Error; err != nil {
-		return err
-	}
 	if err = cleanupLegacyTrojanSettings(); err != nil {
 		return err
 	}

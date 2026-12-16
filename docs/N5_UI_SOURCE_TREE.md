@@ -193,7 +193,6 @@ n5-ui/
 │   │   ├── config.json
 │   │   ├── inbound.go
 │   │   ├── panel.go
-│   │   ├── portlimit.go
 │   │   ├── reality.go
 │   │   ├── server.go
 │   │   ├── setting.go
@@ -257,9 +256,6 @@ n5-ui/
 ├── x-ui.sh
 ├── x-ui_en.sh
 ├── x-ui.service
-├── xui-portlimit-sync.service
-├── xui-portlimit-sync.sh
-├── xui-portlimit-sync.timer
 ├── N5_UI_PHASE1_BRANDING_REPORT.md
 ├── go.mod
 └── go.sum
@@ -359,7 +355,6 @@ n5-ui/
 | `web/service/user.go` | 用户认证与密码处理 | `IndexController`、`SettingController` |
 | `web/service/server.go` | 程序运行状态、服务控制 | `ServerController` |
 | `web/service/panel.go` | 面板运行信息辅助 | `ServerController` |
-| `web/service/portlimit.go` | 端口限制同步 | job / 外部同步脚本 |
 | `web/service/reality.go` | Reality 默认模板、X25519 密钥生成 | `RealityController` |
 | `web/service/access_ip.go` | 接入 IP 记录、清理、统计 | `AccessIPController`、job |
 | `web/service/config.json` | 原 x-ui 默认 Xray 模板 | `SettingService` 默认值 |

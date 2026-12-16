@@ -15,7 +15,6 @@ import (
 type InboundController struct {
 	inboundService service.InboundService
 	xrayService    service.XrayService
-	portLimit      service.PortLimitService
 }
 
 func NewInboundController(g *gin.RouterGroup) *InboundController {
@@ -33,10 +32,6 @@ func (a *InboundController) initRouter(g *gin.RouterGroup) {
 	g.POST("/del/:id", a.delInbound)
 	g.POST("/update/:id", a.updateInbound)
 	g.POST("/shadowsocks/key", a.generateShadowsocksKey)
-	g.POST("/portlimit/sync", a.syncPortLimit)
-	g.POST("/portlimit/logs", a.getPortLimitLogs)
-	g.POST("/portlimit/status", a.getPortLimitStatus)
-	g.POST("/portlimit/diag", a.getPortLimitDiag)
 }
 
 func (a *InboundController) generateShadowsocksKey(c *gin.Context) {
@@ -96,7 +91,6 @@ func (a *InboundController) addInbound(c *gin.Context) {
 	jsonMsg(c, "add", err)
 	if err == nil {
 		a.xrayService.SetToNeedRestart()
-		a.portLimit.SyncNow()
 	}
 }
 
@@ -110,7 +104,6 @@ func (a *InboundController) delInbound(c *gin.Context) {
 	jsonMsg(c, "delete", err)
 	if err == nil {
 		a.xrayService.SetToNeedRestart()
-		a.portLimit.SyncNow()
 	}
 }
 
@@ -132,42 +125,6 @@ func (a *InboundController) updateInbound(c *gin.Context) {
 	jsonMsg(c, "update", err)
 	if err == nil {
 		a.xrayService.SetToNeedRestart()
-		a.portLimit.SyncNow()
 	}
 }
 
-func (a *InboundController) syncPortLimit(c *gin.Context) {
-	output, err := a.portLimit.SyncNowBlocking()
-	if err != nil {
-		jsonMsg(c, "sync port-limit", err)
-		return
-	}
-	jsonObj(c, output, nil)
-}
-
-func (a *InboundController) getPortLimitLogs(c *gin.Context) {
-	logs, err := a.portLimit.GetRecentLogs(120)
-	if err != nil {
-		jsonMsg(c, "get port-limit logs", err)
-		return
-	}
-	jsonObj(c, logs, nil)
-}
-
-func (a *InboundController) getPortLimitStatus(c *gin.Context) {
-	rules, err := a.portLimit.GetRuleStatus()
-	if err != nil {
-		jsonMsg(c, "get port-limit status", err)
-		return
-	}
-	jsonObj(c, rules, nil)
-}
-
-func (a *InboundController) getPortLimitDiag(c *gin.Context) {
-	diag, err := a.portLimit.BuildDiagnostics()
-	if err != nil {
-		jsonMsg(c, "build port-limit diagnostics", err)
-		return
-	}
-	jsonObj(c, diag, nil)
-}
