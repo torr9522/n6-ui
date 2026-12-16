@@ -15,9 +15,18 @@
     <a-form-item label="启用 udp">
         <a-switch v-model="inbound.settings.udp"></a-switch>
     </a-form-item>
-    <a-form-item v-if="inbound.settings.udp"
-                 label="IP">
-        <a-input v-model.trim="inbound.settings.ip"></a-input>
+    <a-form-item v-if="inbound.settings.udp">
+        <span slot="label">
+            UDP Relay IP
+            <a-tooltip>
+                <template slot="title">
+                    通常留空自动处理；内网/NAT 可填写客户端可达的 IPv4
+                </template>
+                <a-icon type="question-circle" theme="filled"></a-icon>
+            </a-tooltip>
+        </span>
+        <a-input v-model.trim="inbound.settings.ip"
+                 placeholder="通常留空自动处理；内网/NAT 可填写客户端可达的 IPv4"></a-input>
     </a-form-item>
 </a-form>
 {{end}}

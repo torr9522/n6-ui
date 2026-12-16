@@ -1451,6 +1451,15 @@ class Inbound extends XrayCommonClass {
                     return `Shadowsocks 2022 密钥必须是标准 Base64，解码后为 ${keyLength} 字节`;
                 }
                 break;
+            case Protocols.SOCKS:
+            case Protocols.MIXED: {
+                const relayIP = typeof this.settings.ip === 'string' ? this.settings.ip.trim() : '';
+                if (this.settings.udp && relayIP !== '' &&
+                    !Inbound.SocksSettings.isValidIPv4(relayIP)) {
+                    return 'UDP Relay IP 必须是合法 IPv4 地址';
+                }
+                break;
+            }
         }
         return '';
     }
@@ -2157,14 +2166,14 @@ Inbound.MtprotoSettings.MtUser = class extends XrayCommonClass {
 };
 
 Inbound.SocksSettings = class extends Inbound.Settings {
-    constructor(protocol, auth='noauth', accounts=[new Inbound.SocksSettings.SocksAccount()], udp=true, ip='127.0.0.1') {
+    constructor(protocol, auth='noauth', accounts=[new Inbound.SocksSettings.SocksAccount()], udp=true, ip='') {
         super(protocol);
         this.auth = auth === 'password' ? 'password' : 'noauth';
         this.accounts = Array.isArray(accounts) && accounts.length > 0
             ? accounts
             : [new Inbound.SocksSettings.SocksAccount()];
         this.udp = udp;
-        this.ip = ObjectUtil.isEmpty(ip) ? '127.0.0.1' : ip;
+        this.ip = typeof ip === 'string' ? ip.trim() : '';
     }
 
     addAccount(account) {
@@ -2194,6 +2203,17 @@ Inbound.SocksSettings = class extends Inbound.Settings {
         return defaultValue;
     }
 
+    static isValidIPv4(value) {
+        if (typeof value !== 'string') {
+            return false;
+        }
+        const parts = value.trim().split('.');
+        if (parts.length !== 4) {
+            return false;
+        }
+        return parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+    }
+
     static fromJson(json={}) {
         const hasAuth = Object.prototype.hasOwnProperty.call(json, 'auth');
         const hasAccounts = Array.isArray(json.accounts) && json.accounts.length > 0;
@@ -2211,7 +2231,7 @@ Inbound.SocksSettings = class extends Inbound.Settings {
             auth,
             accounts,
             Inbound.SocksSettings.parseUdp(json.udp, true),
-            ObjectUtil.isEmpty(json.ip) ? '127.0.0.1' : json.ip,
+            json.ip,
         );
     }
 
@@ -2219,12 +2239,16 @@ Inbound.SocksSettings = class extends Inbound.Settings {
         if (!Array.isArray(this.accounts) || this.accounts.length === 0) {
             this.accounts = [new Inbound.SocksSettings.SocksAccount()];
         }
-        return {
+        const json = {
             auth: this.auth,
             accounts: this.auth === 'password' ? this.accounts.map(account => account.toJson()) : undefined,
             udp: this.udp,
-            ip: this.ip,
         };
+        const ip = typeof this.ip === 'string' ? this.ip.trim() : '';
+        if (this.udp && ip !== '') {
+            json.ip = ip;
+        }
+        return json;
     }
 };
 Inbound.SocksSettings.SocksAccount = class extends XrayCommonClass {
@@ -2240,7 +2264,7 @@ Inbound.SocksSettings.SocksAccount = class extends XrayCommonClass {
 };
 
 Inbound.MixedSettings = class extends Inbound.SocksSettings {
-    constructor(protocol, auth='noauth', accounts=[new Inbound.SocksSettings.SocksAccount()], udp=true, ip='127.0.0.1') {
+    constructor(protocol, auth='noauth', accounts=[new Inbound.SocksSettings.SocksAccount()], udp=true, ip='') {
         super(protocol, auth, accounts, udp, ip);
     }
 
@@ -2261,7 +2285,7 @@ Inbound.MixedSettings = class extends Inbound.SocksSettings {
             auth,
             accounts,
             Inbound.SocksSettings.parseUdp(json.udp, true),
-            ObjectUtil.isEmpty(json.ip) ? '127.0.0.1' : json.ip,
+            json.ip,
         );
     }
 };

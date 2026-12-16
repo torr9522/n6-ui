@@ -10,6 +10,7 @@ import (
 	ssservice "github.com/torr9522/n6-ui/web/service/shadowsocks"
 	"github.com/torr9522/n6-ui/xray"
 	"gorm.io/gorm"
+	"net"
 	"strings"
 	"time"
 )
@@ -32,7 +33,7 @@ type socksInboundSettings struct {
 	Auth     string                   `json:"auth"`
 	Accounts []map[string]interface{} `json:"accounts"`
 	Udp      interface{}              `json:"udp"`
-	IP       string                   `json:"ip"`
+	IP       string                   `json:"ip,omitempty"`
 }
 
 type shadowsocksInboundSettings struct {
@@ -108,9 +109,11 @@ func (s *InboundService) normalizeProtocolSettings(inbound *model.Inbound) {
 			return
 		}
 		socks.Auth = normalizeSocksAuth(socks.Auth, len(socks.Accounts) > 0)
-		socks.Udp = normalizeSocksUDPValue(socks.Udp)
-		if strings.TrimSpace(socks.IP) == "" {
-			socks.IP = "127.0.0.1"
+		udp := normalizeSocksUDPValue(socks.Udp)
+		socks.Udp = udp
+		socks.IP = strings.TrimSpace(socks.IP)
+		if !udp {
+			socks.IP = ""
 		}
 		if socks.Auth != "password" {
 			socks.Accounts = nil
@@ -126,6 +129,25 @@ func (s *InboundService) normalizeProtocolSettings(inbound *model.Inbound) {
 }
 
 func (s *InboundService) validateProtocolSettings(inbound *model.Inbound) error {
+	if inbound.Protocol == model.Socks || inbound.Protocol == model.Mixed {
+		settings := strings.TrimSpace(inbound.Settings)
+		if settings == "" {
+			return nil
+		}
+		var socks socksInboundSettings
+		if err := json.Unmarshal([]byte(settings), &socks); err != nil {
+			return nil
+		}
+		udp := normalizeSocksUDPValue(socks.Udp)
+		relayIP := strings.TrimSpace(socks.IP)
+		if udp && relayIP != "" {
+			parsedIP := net.ParseIP(relayIP)
+			if parsedIP == nil || parsedIP.To4() == nil {
+				return common.NewError("UDP Relay IP 必须是合法 IPv4 地址")
+			}
+		}
+		return nil
+	}
 	if inbound.Protocol != model.Shadowsocks {
 		return nil
 	}
