@@ -59,11 +59,11 @@ n6-ui 是基于 n3-ui 建立的独立二开项目，当前安装与发布源已�
 本版本推荐在全新 Debian 系统上安装。当前版本暂不承诺旧版本原地升级兼容性；如需更换版本，建议先完整备份 `/etc/x-ui`、数据库和重要配置。
 
 ```
-bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/v0.1.0/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/main/install.sh)
 ```    
 For English Users,please use the following command to install English supported version:  
 ```
-bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/v0.1.0/install_en.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/main/install_en.sh)
 ```
 
 当前 Stable Runtime 仅正式支持 amd64/x86_64。ARM64 源码可能包含兼容代码，但本版本不提供 ARM64 Stable Runtime 承诺。

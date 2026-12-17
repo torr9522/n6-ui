@@ -25,7 +25,7 @@
 当前默认安装命令：
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n5-ui/v0.2.0/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/main/install.sh)
 ```
 
 英文安装：

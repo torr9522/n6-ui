@@ -77,11 +77,11 @@ Make sure your system `bash`, `curl`, and network are ready. The validated envir
 Clean Install is recommended. In-place upgrade compatibility is not claimed or guaranteed for this release. Before changing versions, back up `/etc/x-ui`, the database, and important configuration.
 
 ```
-bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/v0.1.0/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/main/install.sh)
 ```  
 For English Users,please use the following command to install English supported version:  
 ```
-bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/v0.1.0/install_en.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/main/install_en.sh)
 ``` 
 
 The official Stable Runtime is supported on amd64/x86_64 only. ARM64 source compatibility is not an ARM64 Stable Runtime commitment.
