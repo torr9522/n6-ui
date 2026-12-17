@@ -222,6 +222,11 @@ func TestSubscriptionServiceAddUpdateRefreshPreservesEnableAndOrder(t *testing.T
 
 func TestSubscriptionServiceGenerateBase64PreservesInboundOrder(t *testing.T) {
 	initServiceTestDB(t)
+	shareFile := filepath.Join(t.TempDir(), "share_addresses.json")
+	prevSharePath := SetShareAddressPathForTest(shareFile)
+	t.Cleanup(func() {
+		SetShareAddressPathForTest(prevSharePath)
+	})
 
 	vmess := createSubscriptionTestInbound(t, createVMessTCPInbound(30201, "vmess-first"))
 	vless := createSubscriptionTestInbound(t, createVLESSTCPInbound(30202, "vless-second"))
