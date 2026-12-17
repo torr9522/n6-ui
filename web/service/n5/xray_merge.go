@@ -197,7 +197,7 @@ func mergeRoutingConfig(cfg *xray.Config, extension map[string]interface{}) erro
 	if err != nil {
 		return err
 	}
-	baseRouting["rules"] = append(baseRules, extRules...)
+	baseRouting["rules"] = mergeRoutingRulesWithDokodemoPriority(baseRules, extRules)
 
 	baseBalancers, err := normalizeInterfaceSlice(baseRouting["balancers"])
 	if err != nil {
@@ -277,4 +277,154 @@ func hashJSONValue(value interface{}) (string, error) {
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+const dokodemoFreedomOutboundTag = "dokodemo-freedom"
+
+func mergeRoutingRulesWithDokodemoPriority(baseRules []interface{}, extRules []interface{}) []interface{} {
+	dokodemoRuleIndex := -1
+	dokodemoTags := make([]string, 0)
+	dokodemoTagSet := make(map[string]struct{})
+
+	for idx, item := range baseRules {
+		ruleMap, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if tag, _ := ruleMap["outboundTag"].(string); tag == dokodemoFreedomOutboundTag {
+			dokodemoRuleIndex = idx
+			for _, inboundTag := range extractRuleStringSlice(ruleMap["inboundTag"]) {
+				if inboundTag == "" {
+					continue
+				}
+				if _, dup := dokodemoTagSet[inboundTag]; !dup {
+					dokodemoTagSet[inboundTag] = struct{}{}
+					dokodemoTags = append(dokodemoTags, inboundTag)
+				}
+			}
+			break
+		}
+	}
+
+	if dokodemoRuleIndex < 0 || len(dokodemoTagSet) == 0 {
+		merged := make([]interface{}, 0, len(baseRules)+len(extRules))
+		merged = append(merged, baseRules...)
+		merged = append(merged, extRules...)
+		return merged
+	}
+
+	dokodemoExtRules := make([]interface{}, 0)
+	otherExtRules := make([]interface{}, 0)
+	coveredByDefault := make(map[string]struct{})
+
+	for _, item := range extRules {
+		ruleMap, ok := item.(map[string]interface{})
+		if !ok {
+			otherExtRules = append(otherExtRules, item)
+			continue
+		}
+		inboundTags := extractRuleStringSlice(ruleMap["inboundTag"])
+		if len(inboundTags) == 0 {
+			otherExtRules = append(otherExtRules, item)
+			continue
+		}
+
+		matchedDokodemo := make([]string, 0, len(inboundTags))
+		matchedOther := make([]string, 0, len(inboundTags))
+		for _, tag := range inboundTags {
+			if _, isDoko := dokodemoTagSet[tag]; isDoko {
+				matchedDokodemo = append(matchedDokodemo, tag)
+			} else {
+				matchedOther = append(matchedOther, tag)
+			}
+		}
+
+		if len(matchedDokodemo) == 0 {
+			otherExtRules = append(otherExtRules, item)
+			continue
+		}
+
+		isCatchAll := isCatchAllInboundRule(ruleMap)
+		for _, tag := range matchedDokodemo {
+			if isCatchAll {
+				coveredByDefault[tag] = struct{}{}
+			}
+		}
+
+		if len(matchedOther) == 0 {
+			dokodemoExtRules = append(dokodemoExtRules, item)
+		} else {
+			dokoClone := cloneRuleMapWithInboundTags(ruleMap, matchedDokodemo)
+			otherClone := cloneRuleMapWithInboundTags(ruleMap, matchedOther)
+			dokodemoExtRules = append(dokodemoExtRules, dokoClone)
+			otherExtRules = append(otherExtRules, otherClone)
+		}
+	}
+
+	remainingDokodemoTags := make([]string, 0, len(dokodemoTags))
+	for _, tag := range dokodemoTags {
+		if _, covered := coveredByDefault[tag]; !covered {
+			remainingDokodemoTags = append(remainingDokodemoTags, tag)
+		}
+	}
+
+	merged := make([]interface{}, 0, len(baseRules)+len(extRules))
+	merged = append(merged, baseRules[:dokodemoRuleIndex]...)
+	merged = append(merged, dokodemoExtRules...)
+	if len(remainingDokodemoTags) > 0 {
+		dokoBaseRule := baseRules[dokodemoRuleIndex].(map[string]interface{})
+		merged = append(merged, cloneRuleMapWithInboundTags(dokoBaseRule, remainingDokodemoTags))
+	}
+	merged = append(merged, baseRules[dokodemoRuleIndex+1:]...)
+	merged = append(merged, otherExtRules...)
+	return merged
+}
+
+func extractRuleStringSlice(value interface{}) []string {
+	switch typed := value.(type) {
+	case []string:
+		return typed
+	case []interface{}:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func isCatchAllInboundRule(ruleMap map[string]interface{}) bool {
+	_, hasOutbound := ruleMap["outboundTag"]
+	_, hasBalancer := ruleMap["balancerTag"]
+	if !hasOutbound && !hasBalancer {
+		return false
+	}
+	for key, val := range ruleMap {
+		switch key {
+		case "type", "inboundTag", "outboundTag", "balancerTag", "ruleTag":
+			continue
+		default:
+			if val != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func cloneRuleMapWithInboundTags(src map[string]interface{}, tags []string) map[string]interface{} {
+	cloned := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		cloned[k] = v
+	}
+	ifaceTags := make([]interface{}, 0, len(tags))
+	for _, tag := range tags {
+		ifaceTags = append(ifaceTags, tag)
+	}
+	cloned["inboundTag"] = ifaceTags
+	return cloned
 }

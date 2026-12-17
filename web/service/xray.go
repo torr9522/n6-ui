@@ -95,10 +95,16 @@ func (s *XrayService) getXrayConfigWithMeta() (*xray.Config, *n5service.XrayMerg
 		return nil, nil, err
 	}
 	allowPrivateOutboundNeeded := false
+	validEnabledInbounds := make([]*model.Inbound, 0, len(inbounds))
 	for _, inbound := range inbounds {
 		if !inbound.Enable {
 			continue
 		}
+		if streamErr := s.inboundService.ValidateStreamSettings(inbound); streamErr != nil {
+			logger.Warningf("skipping inbound id=%d tag=%s port=%d protocol=%s due to unsupported stream transport: %v", inbound.Id, inbound.Tag, inbound.Port, inbound.Protocol, streamErr)
+			continue
+		}
+		validEnabledInbounds = append(validEnabledInbounds, inbound)
 		inboundConfig := inbound.GenXrayInboundConfig()
 		xrayConfig.InboundConfigs = append(xrayConfig.InboundConfigs, *inboundConfig)
 		if inbound.Protocol == model.Dokodemo || inbound.Protocol == model.Tunnel {
@@ -106,7 +112,7 @@ func (s *XrayService) getXrayConfigWithMeta() (*xray.Config, *n5service.XrayMerg
 		}
 	}
 	if allowPrivateOutboundNeeded {
-		err = s.ensureDokodemoTunnelRouting(xrayConfig, inbounds)
+		err = s.ensureDokodemoTunnelRouting(xrayConfig, validEnabledInbounds)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -161,9 +167,14 @@ func (s *XrayService) ensureDokodemoTunnelRouting(xrayConfig *xray.Config, inbou
 		OutboundTag: dokodemoFreedomTag,
 	}
 
+	insertAt := 0
+	for insertAt < len(routing.Rules) && isAPIRoutingRule(routing.Rules[insertAt]) {
+		insertAt++
+	}
 	rules := make([]routingRule, 0, len(routing.Rules)+1)
+	rules = append(rules, routing.Rules[:insertAt]...)
 	rules = append(rules, rule)
-	rules = append(rules, routing.Rules...)
+	rules = append(rules, routing.Rules[insertAt:]...)
 	routing.Rules = rules
 
 	data, err := json.Marshal(routing)
@@ -172,6 +183,19 @@ func (s *XrayService) ensureDokodemoTunnelRouting(xrayConfig *xray.Config, inbou
 	}
 	xrayConfig.RouterConfig = data
 	return nil
+}
+
+
+func isAPIRoutingRule(rule routingRule) bool {
+	if rule.OutboundTag == "api" {
+		return true
+	}
+	for _, tag := range rule.InboundTag {
+		if tag == "api" {
+			return true
+		}
+	}
+	return false
 }
 
 func ensureTaggedFreedomOutbound(xrayConfig *xray.Config) error {

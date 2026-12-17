@@ -45,6 +45,7 @@ jobs:
           node scripts/test-reality-share.js
           node scripts/test-shadowsocks-model.js
           node scripts/test-socks-udp-model.js
+          node scripts/test-transport-model.js
 
       - name: Build N6 panel amd64 binary
         run: |

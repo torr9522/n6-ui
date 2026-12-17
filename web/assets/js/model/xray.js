@@ -711,11 +711,8 @@ class StreamSettings extends XrayCommonClass {
             tlsSettings: this.isTls ? this.tls.toJson() : undefined,
             xtlsSettings: this.isXTls ? this.tls.toJson() : undefined,
             realitySettings: this.isReality ? this.reality.toJson() : undefined,
-            tcpSettings: network === 'tcp' ? this.tcp.toJson() : undefined,
-            kcpSettings: network === 'kcp' ? this.kcp.toJson() : undefined,
+            tcpSettings: network === 'tcp' || network === 'raw' ? this.tcp.toJson() : undefined,
             wsSettings: network === 'ws' ? this.ws.toJson() : undefined,
-            httpSettings: network === 'http' ? this.http.toJson() : undefined,
-            quicSettings: network === 'quic' ? this.quic.toJson() : undefined,
             grpcSettings: network === 'grpc' ? this.grpc.toJson() : undefined,
         };
     }
@@ -1138,25 +1135,42 @@ class Inbound extends XrayCommonClass {
         };
     }
 
+    static validateStreamNetwork(network) {
+        const normalized = ObjectUtil.isEmpty(network) ? 'tcp' : String(network).trim().toLowerCase();
+        switch (normalized) {
+            case 'tcp':
+            case 'raw':
+            case 'ws':
+            case 'grpc':
+            case 'httpupgrade':
+            case 'xhttp':
+            case 'splithttp':
+                return '';
+            case 'kcp':
+                return '当前 Xray 核心不支持 kcp 传输协议，请改用 tcp、ws、grpc、httpupgrade 或 xhttp';
+            case 'http':
+            case 'h2':
+                return '当前 Xray 核心不支持旧版 http/h2 流传输协议，请改用 tcp、ws、grpc、httpupgrade 或 xhttp（HTTP 代理入站协议不受影响）';
+            case 'quic':
+                return '当前 Xray 核心不支持 quic 传输协议，请改用 tcp、ws、grpc、httpupgrade 或 xhttp';
+            default:
+                return '当前 Xray 核心不支持该传输协议: ' + normalized;
+        }
+    }
+
     static normalizeShareNetwork(network) {
         if (ObjectUtil.isEmpty(network)) {
             return 'tcp';
         }
-        switch (String(network).toLowerCase()) {
-            case 'tcp':
-            case 'kcp':
-            case 'ws':
-            case 'quic':
-            case 'grpc':
-                return String(network).toLowerCase();
-            case 'http':
-            case 'h2':
-                return 'http';
-            case 'httpupgrade':
-                throw new Error('当前不支持 HTTPUpgrade 传输');
-            default:
-                throw new Error('不支持的传输类型: ' + network);
+        const normalized = String(network).trim().toLowerCase();
+        const err = Inbound.validateStreamNetwork(normalized);
+        if (!ObjectUtil.isEmpty(err)) {
+            throw new Error(err);
         }
+        if (normalized === 'raw') {
+            return 'tcp';
+        }
+        return normalized;
     }
 
     static setShareHeader(headers, name, value) {
@@ -1384,6 +1398,13 @@ class Inbound extends XrayCommonClass {
         };
     }
 
+    hasUnsupportedStreamNetwork() {
+        if (!this.canEnableStream()) {
+            return false;
+        }
+        return !ObjectUtil.isEmpty(Inbound.validateStreamNetwork(this.stream && this.stream.network));
+    }
+
     validateBasic() {
         const port = Number(this.port);
         if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -1395,10 +1416,22 @@ class Inbound extends XrayCommonClass {
                 if (ObjectUtil.isEmpty(this.settings.vmesses[0].id)) {
                     return 'VMess UUID 不能为空';
                 }
+                {
+                    const streamErr = Inbound.validateStreamNetwork(this.stream && this.stream.network);
+                    if (!ObjectUtil.isEmpty(streamErr)) {
+                        return streamErr;
+                    }
+                }
                 break;
             case Protocols.VLESS:
                 if (ObjectUtil.isEmpty(this.settings.vlesses[0].id)) {
                     return 'VLESS UUID 不能为空';
+                }
+                {
+                    const streamErr = Inbound.validateStreamNetwork(this.stream && this.stream.network);
+                    if (!ObjectUtil.isEmpty(streamErr)) {
+                        return streamErr;
+                    }
                 }
                 if (this.reality) {
                     if (!this.canEnableReality()) {
@@ -1437,6 +1470,12 @@ class Inbound extends XrayCommonClass {
                 if (ObjectUtil.isEmpty(this.settings.clients[0].password)) {
                     return 'Trojan 密码不能为空';
                 }
+                {
+                    const streamErr = Inbound.validateStreamNetwork(this.stream && this.stream.network);
+                    if (!ObjectUtil.isEmpty(streamErr)) {
+                        return streamErr;
+                    }
+                }
                 break;
             case Protocols.SHADOWSOCKS:
                 if (ObjectUtil.isEmpty(this.settings.method)) {
@@ -1469,6 +1508,10 @@ class Inbound extends XrayCommonClass {
             return '';
         }
         let network = this.stream.network;
+        const vmNetErr = Inbound.validateStreamNetwork(network);
+        if (!ObjectUtil.isEmpty(vmNetErr)) {
+            return '';
+        }
         let type = 'none';
         let host = '';
         let path = '';
@@ -1540,6 +1583,9 @@ class Inbound extends XrayCommonClass {
         const uuid = settings.vlesses[0].id;
         const port = this.port;
         const type = this.stream.network;
+        if (!ObjectUtil.isEmpty(Inbound.validateStreamNetwork(type))) {
+            return '';
+        }
         const params = new Map();
         params.set("encryption", settings.decryption || "none");
         params.set("type", this.stream.network);
@@ -1649,6 +1695,9 @@ class Inbound extends XrayCommonClass {
     }
 
     genTrojanLink(address='', remark='', overrideAddress=false) {
+        if (!ObjectUtil.isEmpty(Inbound.validateStreamNetwork(this.stream && this.stream.network))) {
+            return '';
+        }
         let settings = this.settings;
         if (overrideAddress) {
             address = normalizeShareAddress(address, true);

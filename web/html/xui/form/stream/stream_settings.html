@@ -4,38 +4,25 @@
     <a-form-item label="传输">
         <a-select v-model="inbound.stream.network" @change="streamNetworkChange">
             <a-select-option value="tcp">tcp</a-select-option>
-            <a-select-option value="kcp" :disabled="inbound.reality">kcp</a-select-option>
             <a-select-option value="ws" :disabled="inbound.reality">ws</a-select-option>
-            <a-select-option value="http" :disabled="inbound.reality">http</a-select-option>
-            <a-select-option value="quic" :disabled="inbound.reality">quic</a-select-option>
             <a-select-option value="grpc">grpc</a-select-option>
         </a-select>
     </a-form-item>
 </a-form>
+
+<a-alert v-if="inbound.hasUnsupportedStreamNetwork && inbound.hasUnsupportedStreamNetwork()"
+         type="warning" show-icon style="margin-bottom: 12px;"
+         message="当前节点使用了 Xray 26.5.3 已移除的旧传输协议（kcp / http / quic），请切换为 tcp、ws 或 grpc 后再保存。">
+</a-alert>
 
 <!-- tcp -->
 <template v-if="inbound.stream.network === 'tcp'">
     {{template "form/streamTCP"}}
 </template>
 
-<!-- kcp -->
-<template v-if="inbound.stream.network === 'kcp'">
-    {{template "form/streamKCP"}}
-</template>
-
 <!-- ws -->
 <template v-if="inbound.stream.network === 'ws'">
     {{template "form/streamWS"}}
-</template>
-
-<!-- http -->
-<template v-if="inbound.stream.network === 'http'">
-    {{template "form/streamHTTP"}}
-</template>
-
-<!-- quic -->
-<template v-if="inbound.stream.network === 'quic'">
-    {{template "form/streamQUIC"}}
 </template>
 
 <!-- grpc -->
