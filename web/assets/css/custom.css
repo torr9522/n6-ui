@@ -16,6 +16,15 @@
     min-height: 100vh;
 }
 
+.n5-light-sidebar.ant-layout-sider-collapsed {
+    box-shadow: none !important;
+    border-right: 0 !important;
+}
+
+.n5-light-sidebar-drawer:not(.ant-drawer-open) .ant-drawer-content-wrapper {
+    box-shadow: none !important;
+}
+
 .n5-light-sidebar .ant-layout-sider-children {
     background: #fff;
     min-height: 100vh;
@@ -219,9 +228,56 @@
     background-color: #EBEEF5;
 }
 
+.n5-ellipsis-cell {
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+}
+
 @media (max-width: 768px) {
+    #sider,
+    .n5-light-sidebar {
+        display: none !important;
+        box-shadow: none !important;
+        border-right: 0 !important;
+    }
+
+    .drawer-handle {
+        top: 10px;
+        width: 40px;
+        height: 36px;
+        line-height: 36px;
+        right: -40px;
+        border-radius: 0 8px 8px 0;
+    }
+
     #content-layout .ant-layout-content {
-        margin: 16px 8px !important;
+        margin: 54px 8px 16px !important;
+    }
+
+    .ant-card-head {
+        padding: 0 12px;
+    }
+
+    .ant-card-head-wrapper {
+        flex-wrap: wrap;
+    }
+
+    .ant-card-head-title {
+        white-space: normal;
+        overflow: visible;
+        padding: 12px 0;
+    }
+
+    .ant-card-head-title > div {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+    }
+
+    .ant-card-head-title > div > .ant-btn {
+        margin-left: 0 !important;
     }
 
     .ant-card-body {
@@ -236,24 +292,25 @@
         -webkit-overflow-scrolling: touch;
     }
 
-    .ant-table-wrapper .ant-table {
-        min-width: max-content;
+    .ant-table-body {
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .ant-table-content > .ant-table-body > table {
+        min-width: 100%;
+        width: max-content;
     }
 
     .ant-table-thead > tr > th,
     .ant-table-tbody > tr > td {
         white-space: nowrap;
+        padding: 12px 10px;
     }
 
     .ant-table-tbody > tr > td {
-        max-width: 240px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-
-    .ant-table-tbody > tr > td:last-child,
-    .ant-table-thead > tr > th:last-child {
         max-width: none;
+        overflow: visible;
+        text-overflow: clip;
     }
 
     .ant-modal {

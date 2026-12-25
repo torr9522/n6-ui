@@ -51,7 +51,7 @@
 <!--                        <a-input v-model="searchKey" placeholder="搜索" autofocus style="max-width: 300px"></a-input>-->
                         <a-table :columns="columns" :row-key="dbInbound => dbInbound.id"
                                  :data-source="dbInbounds"
-                                 :loading="spinning" :scroll="{ x: 1500 }"
+                                 :loading="spinning" :scroll="{ x: 1082 }"
                                  :pagination="false"
                                  style="margin-top: 20px"
                                  @change="() => getDBInbounds()">
@@ -200,52 +200,53 @@
     const columns = [{
         title: "操作",
         align: 'center',
-        width: 30,
+        width: 68,
         scopedSlots: { customRender: 'action' },
     }, {
         title: "启用",
         align: 'center',
-        width: 40,
+        width: 76,
         scopedSlots: { customRender: 'enable' },
     }, {
         title: "id",
         align: 'center',
         dataIndex: "id",
-        width: 30,
+        width: 56,
     }, {
         title: "备注",
         align: 'center',
-        width: 100,
+        width: 168,
         dataIndex: "remark",
+        className: 'n5-ellipsis-cell',
     }, {
         title: "协议",
         align: 'center',
-        width: 60,
+        width: 96,
         scopedSlots: { customRender: 'protocol' },
     }, {
         title: "端口",
         align: 'center',
         dataIndex: "port",
-        width: 60,
+        width: 84,
     }, {
         title: "流量",
         align: 'center',
-        width: 150,
+        width: 210,
         scopedSlots: { customRender: 'traffic' },
     }, {
         title: "详情",
         align: 'center',
-        width: 40,
+        width: 84,
         scopedSlots: { customRender: 'settings' },
     }, {
         title: "传输",
         align: 'center',
-        width: 60,
+        width: 96,
         scopedSlots: { customRender: 'stream' },
     }, {
         title: "到期时间",
         align: 'center',
-        width: 80,
+        width: 144,
         scopedSlots: { customRender: 'expiryTime' },
     }];
 
