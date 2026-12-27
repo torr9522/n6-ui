@@ -265,3 +265,7 @@ func TestSimpleRuleAPIResponses(t *testing.T) {
 		t.Fatalf("unexpected restart count after delete: %d", restart.calls)
 	}
 }
+
+func (f *fakeRuleService) SyncSimpleRuleToGroup(ruleID string, targetGroupID int) (*simpleservice.SimpleRule, error) {
+	return &simpleservice.SimpleRule{RuleId: ruleID}, nil
+}

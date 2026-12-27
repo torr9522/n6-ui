@@ -254,7 +254,7 @@ func TestSimpleEgressShareAPIResponses(t *testing.T) {
 	svc := &fakeService{
 		parsedShare: &simpleservice.CreateSimpleEgressRequest{
 			Name: "SS2022 节点", Protocol: "ss", Address: "ss.example.com", Port: 8388,
-			Method: "2022-blake3-aes-128-gcm", Password: "AAAAAAAAAAAAAAAAAAAAAA==", Enabled: true,
+			Method: "2022-blake3-aes-128-gcm", Password: "AAAAAAAAAAAAAAAAAAAAAA==", Enabled: ctrlBoolPtr(true),
 		},
 		exportedURL: "ss://canonical-export",
 	}
@@ -276,3 +276,5 @@ func TestSimpleEgressShareAPIResponses(t *testing.T) {
 		t.Fatalf("unexpected export response: %d %s", exportResp.Code, exportResp.Body.String())
 	}
 }
+
+func ctrlBoolPtr(v bool) *bool { return &v }

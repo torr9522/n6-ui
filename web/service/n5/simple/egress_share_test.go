@@ -22,7 +22,7 @@ func TestSimpleEgressShadowsocksShareRoundTrip(t *testing.T) {
 		Port:     8388,
 		Method:   ssservice.Method2022Blake3AES128GCM,
 		Password: key,
-		Enabled:  true,
+		Enabled:  boolPtrHelper(true),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +38,7 @@ func TestSimpleEgressShadowsocksShareRoundTrip(t *testing.T) {
 	if parsed.Name != "SS2022 测试 + 100%" || parsed.Method != ssservice.Method2022Blake3AES128GCM || parsed.Password != key || parsed.Address != "2001:db8::10" || parsed.Port != 8388 {
 		t.Fatalf("share round trip mismatch: %#v", parsed)
 	}
-	if !parsed.Enabled || parsed.Protocol != "ss" {
+	if (parsed.Enabled == nil || !*parsed.Enabled) || parsed.Protocol != "ss" {
 		t.Fatalf("unexpected parsed defaults: %#v", parsed)
 	}
 }
@@ -71,7 +71,7 @@ func TestSimpleEgressShareExportRejectsNonShadowsocks(t *testing.T) {
 	initSimpleTestDB(t)
 	svc := &EgressService{egressService: &n5service.EgressService{}, testService: &fakeTester{}}
 	created, err := svc.CreateSimpleEgress(&CreateSimpleEgressRequest{
-		Name: "socks", Protocol: "socks5", Address: "127.0.0.1", Port: 1080, Enabled: true,
+		Name: "socks", Protocol: "socks5", Address: "127.0.0.1", Port: 1080, Enabled: boolPtrHelper(true),
 	})
 	if err != nil {
 		t.Fatal(err)

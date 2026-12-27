@@ -32,7 +32,7 @@ func TestSimpleEgressServiceShadowsocks2022Methods(t *testing.T) {
 				Port:     37300 + index,
 				Method:   method,
 				Password: key,
-				Enabled:  true,
+				Enabled:  boolPtrHelper(true),
 			})
 			if err != nil {
 				t.Fatalf("create Simple egress failed: %v", err)
@@ -52,7 +52,7 @@ func TestSimpleEgressServiceShadowsocks2022Methods(t *testing.T) {
 				Port:     37400 + index,
 				Method:   method,
 				Password: replacement,
-				Enabled:  true,
+				Enabled:  boolPtrHelper(true),
 			})
 			if err != nil {
 				t.Fatalf("update Simple egress failed: %v", err)
@@ -77,7 +77,7 @@ func TestSimpleEgressServiceRejectsInvalidShadowsocks2022Key(t *testing.T) {
 		Port:     8388,
 		Method:   ssservice.Method2022Blake3AES128GCM,
 		Password: "not-base64",
-		Enabled:  true,
+		Enabled:  boolPtrHelper(true),
 	})
 	if err == nil || !strings.Contains(err.Error(), "Base64") {
 		t.Fatalf("expected Base64 validation error, got %v", err)
@@ -97,7 +97,7 @@ func TestSimpleEgressServiceLegacyShadowsocksPasswordStillWorks(t *testing.T) {
 		Port:     8388,
 		Method:   "aes-256-gcm",
 		Password: "ordinary legacy password",
-		Enabled:  true,
+		Enabled:  boolPtrHelper(true),
 	})
 	if err != nil {
 		t.Fatalf("legacy Shadowsocks create failed: %v", err)

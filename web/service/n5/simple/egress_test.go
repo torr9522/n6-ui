@@ -61,7 +61,7 @@ func TestSimpleEgressServiceCreateSocksAndList(t *testing.T) {
 		Port:     1080,
 		Username: "demo-user",
 		Password: "demo-pass",
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create simple egress failed: %v", err)
@@ -127,7 +127,7 @@ func TestSimpleEgressServiceDelete(t *testing.T) {
 		Protocol: "socks5",
 		Address:  "example.org",
 		Port:     2080,
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create simple egress failed: %v", err)
@@ -167,7 +167,7 @@ func TestSimpleEgressServiceTest(t *testing.T) {
 		Protocol: "socks",
 		Address:  "example.net",
 		Port:     3080,
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create simple egress failed: %v", err)
@@ -197,7 +197,7 @@ func TestSimpleEgressServiceCreateShadowsocksConfig(t *testing.T) {
 		Port:     8388,
 		Method:   "aes-256-gcm",
 		Password: "ss-password",
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create simple shadowsocks egress failed: %v", err)
@@ -256,7 +256,7 @@ func TestSimpleEgressServiceUpdateSocksKeepsTag(t *testing.T) {
 		Port:     1080,
 		Username: "old-user",
 		Password: "old-pass",
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create simple egress failed: %v", err)
@@ -270,7 +270,7 @@ func TestSimpleEgressServiceUpdateSocksKeepsTag(t *testing.T) {
 		Port:     2080,
 		Username: "new-user",
 		Password: "new-pass",
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("update simple egress failed: %v", err)
@@ -321,7 +321,7 @@ func TestSimpleEgressServiceUpdateShadowsocksKeepsTag(t *testing.T) {
 		Port:     8388,
 		Method:   "aes-128-gcm",
 		Password: "old-ss-pass",
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create shadowsocks egress failed: %v", err)
@@ -335,7 +335,7 @@ func TestSimpleEgressServiceUpdateShadowsocksKeepsTag(t *testing.T) {
 		Port:     8488,
 		Method:   "chacha20-poly1305",
 		Password: "new-ss-pass",
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("update shadowsocks egress failed: %v", err)
@@ -389,7 +389,7 @@ func TestSimpleEgressServiceCreateVMessRoundTrip(t *testing.T) {
 		SNI:      "vmess.example.com",
 		Host:     "edge.example.com",
 		Path:     "/vmess",
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create vmess egress failed: %v", err)
@@ -446,7 +446,7 @@ func TestSimpleEgressServiceCreateVLESSRealityRoundTrip(t *testing.T) {
 		Fingerprint: "chrome",
 		SpiderX:     "/probe",
 		Flow:        "xtls-rprx-vision",
-		Enabled:     true,
+		Enabled:     boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create vless reality egress failed: %v", err)
@@ -494,7 +494,7 @@ func TestSimpleEgressServiceCreateVLESSGRPCTLSRoundTrip(t *testing.T) {
 		Security:    "tls",
 		SNI:         "grpc.example.com",
 		ServiceName: "grpc-service",
-		Enabled:     true,
+		Enabled:     boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create vless grpc egress failed: %v", err)
@@ -553,7 +553,7 @@ func TestSimpleEgressServiceAdvancedVMessCanRoundTripInSimple(t *testing.T) {
 		SNI:      loaded.SNI,
 		Host:     loaded.Host,
 		Path:     loaded.Path,
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("update advanced vmess in simple failed: %v", err)
@@ -600,9 +600,11 @@ func TestSimpleEgressServiceRejectUnsupportedAdvanced(t *testing.T) {
 		UUID:     "55555555-5555-5555-5555-555555555555",
 		Network:  "tcp",
 		Security: "none",
-		Enabled:  true,
+		Enabled:  boolPtr(true),
 	})
 	if err == nil {
 		t.Fatal("expected update to reject unsupported advanced config")
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }

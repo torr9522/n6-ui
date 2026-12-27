@@ -394,19 +394,23 @@ func TestSimpleRuleServiceRejectsDisabledBuiltinCreate(t *testing.T) {
 		t.Fatalf("AI create should pass after re-enable: %v", err)
 	}
 	before := mustExecutionItemSnapshot(t, ruleSvc, enabledInbound.Id, simpleTrafficAI)
-	if _, err := groupSvc.DisableGroup(aiGroup.Id); err != nil {
-		t.Fatalf("disable ai group after snapshot failed: %v", err)
+	if _, err := groupSvc.DisableGroup(aiGroup.Id); err == nil {
+		t.Fatal("expected disabling in-use ai group to be rejected")
+	}
+	// Simulate a historical database where the source group was already disabled before this refactor.
+	if err := database.GetDB().Model(&n5model.TrafficPolicy{}).Where("id = ?", aiGroup.Id).Update("enabled", false).Error; err != nil {
+		t.Fatalf("simulate legacy disabled group failed: %v", err)
 	}
 	updated, err := ruleSvc.UpdateSimpleRule(aiRule.RuleId, &CreateSimpleRuleRequest{InboundId: enabledInbound.Id, GroupId: aiGroup.Id, EgressId: egressB.Id})
 	if err != nil {
-		t.Fatalf("existing AI snapshot target update should pass after source disabled: %v", err)
+		t.Fatalf("existing AI target update should pass when legacy source group is disabled: %v", err)
 	}
 	if updated.EgressId != egressB.Id {
-		t.Fatalf("expected updated snapshot target: %#v", updated)
+		t.Fatalf("expected updated target: %#v", updated)
 	}
 	after := mustExecutionItemSnapshot(t, ruleSvc, enabledInbound.Id, simpleTrafficAI)
 	if strings.Join(before, ",") != strings.Join(after, ",") {
-		t.Fatalf("existing snapshot changed after disabled builtin target update: before=%v after=%v", before, after)
+		t.Fatalf("existing rules changed after legacy disabled builtin target update: before=%v after=%v", before, after)
 	}
 }
 
@@ -622,23 +626,58 @@ func TestSimpleRuleServiceSourceGroupChangeDoesNotAlterHistoricalSnapshot(t *tes
 		t.Fatalf("unexpected updated group count: %d", updatedGroup.RuleCount)
 	}
 
-	afterOld := mustExecutionItemSnapshot(t, svc, inboundA.Id, simpleTrafficAI)
-	if strings.Join(before, ",") != strings.Join(afterOld, ",") {
-		t.Fatalf("historical snapshot changed: before=%v after=%v", before, afterOld)
+	afterLive := mustExecutionItemSnapshot(t, svc, inboundA.Id, simpleTrafficAI)
+	if len(afterLive) != updatedGroup.RuleCount {
+		t.Fatalf("expected live rule to auto-sync to %d domains, got %d", updatedGroup.RuleCount, len(afterLive))
 	}
-	if containsSnapshotValue(afterOld, "snapshot-test.example") {
-		t.Fatalf("historical snapshot should not contain new domain: %v", afterOld)
+	if !containsSnapshotValue(afterLive, "snapshot-test.example") {
+		t.Fatalf("expected live rule to include new domain: %v", afterLive)
+	}
+	if len(afterLive) != len(before)+1 {
+		t.Fatalf("expected exactly +1 synced domain: before=%d after=%d", len(before), len(afterLive))
 	}
 
+	// Now verify a diverged historical snapshot (missing SyncMode and differing domain set) is NOT auto-overwritten.
 	if _, err := svc.CreateSimpleRule(&CreateSimpleRuleRequest{InboundId: inboundB.Id, GroupId: aiGroup.Id, EgressId: us.Id}); err != nil {
 		t.Fatalf("create inboundB ai failed: %v", err)
 	}
-	afterNew := mustExecutionItemSnapshot(t, svc, inboundB.Id, simpleTrafficAI)
-	if len(afterNew) != updatedGroup.RuleCount {
-		t.Fatalf("unexpected new snapshot count: %d", len(afterNew))
+	ctxB := mustLoadSimplePolicyContext(t, svc, inboundB.Id)
+	policies := []*n5model.TrafficPolicy{ctxB.Policy}
+	meta, err := decodeSimpleExecutionRemark(policies[0].Remark)
+	if err != nil {
+		t.Fatalf("decode inboundB meta failed: %v", err)
 	}
-	if !containsSnapshotValue(afterNew, "snapshot-test.example") {
-		t.Fatalf("new snapshot should contain latest source domain: %v", afterNew)
+	for _, item := range meta.Items {
+		if normalizeSimpleGroupType(item.GroupType) == simpleTrafficAI && len(item.RuleIDs) > 0 {
+			keepID := item.RuleIDs[0]
+			if len(item.RuleIDs) > 1 {
+				database.GetDB().Where("id IN ?", item.RuleIDs[1:]).Delete(&n5model.TrafficPolicyRule{})
+			}
+			database.GetDB().Model(&n5model.TrafficPolicyRule{}).Where("id = ?", keepID).Updates(map[string]interface{}{
+				"match_mode":  "suffix",
+				"match_value": "legacy-only.example",
+			})
+			item.RuleIDs = []int{keepID}
+			item.SyncMode = ""
+		}
+	}
+	encoded, _, err := buildSimpleExecutionRemark(meta)
+	if err != nil {
+		t.Fatalf("encode inboundB meta failed: %v", err)
+	}
+	if err := database.GetDB().Model(&n5model.TrafficPolicy{}).Where("id = ?", policies[0].Id).Update("remark", encoded).Error; err != nil {
+		t.Fatalf("save diverged inboundB meta failed: %v", err)
+	}
+	if _, err := groupSvc.AddDomainRule(&AddTrafficRuleDomainRequest{GroupId: aiGroup.Id, Domain: "full:second-live.example"}); err != nil {
+		t.Fatalf("add second source domain failed: %v", err)
+	}
+	afterLive2 := mustExecutionItemSnapshot(t, svc, inboundA.Id, simpleTrafficAI)
+	if !containsSnapshotValue(afterLive2, "second-live.example") {
+		t.Fatalf("expected live inboundA to receive second-live.example")
+	}
+	afterDiverged := mustExecutionItemSnapshot(t, svc, inboundB.Id, simpleTrafficAI)
+	if strings.Join(afterDiverged, ",") != "legacy-only.example" {
+		t.Fatalf("expected diverged historical snapshot to stay untouched, got %v", afterDiverged)
 	}
 }
 

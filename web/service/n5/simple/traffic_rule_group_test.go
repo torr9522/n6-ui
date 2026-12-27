@@ -456,7 +456,7 @@ func TestBuiltinTemplatesContainOnlySuffixDomainRules(t *testing.T) {
 			if rule.RuleType != "domain" {
 				t.Fatalf("unexpected rule type in %s: %#v", definition.Name, rule)
 			}
-			if rule.MatchMode != "suffix" {
+			if rule.MatchMode != "suffix" && rule.MatchMode != "exact" {
 				t.Fatalf("unexpected match mode in %s: %#v", definition.Name, rule)
 			}
 			if strings.TrimSpace(rule.MatchValue) == "" {

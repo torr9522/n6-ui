@@ -184,3 +184,19 @@ func TestTrafficRuleGroupAPIResponses(t *testing.T) {
 		t.Fatalf("unexpected update rule body: %s", updateRuleResp.Body.String())
 	}
 }
+
+func (f *fakeTrafficRuleGroupService) ListGroupAssociations(groupId int) ([]*simpleservice.TrafficRuleGroupAssociation, error) {
+	return []*simpleservice.TrafficRuleGroupAssociation{}, nil
+}
+func (f *fakeTrafficRuleGroupService) PreviewSaveGroup(groupId int, req *simpleservice.SaveTrafficRuleGroupRequest) (*simpleservice.TrafficRuleGroupSavePreview, error) {
+	return &simpleservice.TrafficRuleGroupSavePreview{GroupId: groupId}, nil
+}
+func (f *fakeTrafficRuleGroupService) SaveGroupBatch(groupId int, req *simpleservice.SaveTrafficRuleGroupRequest) (*simpleservice.TrafficRuleGroupSaveResult, error) {
+	return &simpleservice.TrafficRuleGroupSaveResult{Group: &simpleservice.TrafficRuleGroup{Id: groupId}}, nil
+}
+func (f *fakeTrafficRuleGroupService) GetTemplateUpdates(groupId int) (*simpleservice.TemplateUpdatesPreview, error) {
+	return &simpleservice.TemplateUpdatesPreview{GroupId: groupId}, nil
+}
+func (f *fakeTrafficRuleGroupService) ApplyTemplateUpdates(groupId int, selectedDomains []string) (*simpleservice.TrafficRuleGroupSaveResult, error) {
+	return &simpleservice.TrafficRuleGroupSaveResult{Group: &simpleservice.TrafficRuleGroup{Id: groupId}}, nil
+}
