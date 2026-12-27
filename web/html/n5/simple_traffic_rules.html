@@ -10,7 +10,7 @@
                 type="info"
                 show-icon
                 style="margin-bottom: 16px;"
-                message="分流规则用于管理可复用规则组；出口规则会在创建时复制快照，后续修改规则组不会自动影响已创建的出口规则。">
+                message="分流规则组用于维护可复用的网站和域名名单；修改规则组并保存后，所有正常关联的出口规则会自动同步，各入站所选出口保持不变。">
             </a-alert>
 
             <a-card title="创建规则组">
@@ -40,8 +40,13 @@
             </a-card>
 
             <a-card title="规则组列表" style="margin-top: 16px;">
-                <a-table :data-source="groups" :pagination="false" :row-key="row => row.id">
-                    <a-table-column title="名称" data-index="name"></a-table-column>
+                <a-table :data-source="groups" :pagination="false" :scroll="{ x: 720 }" :row-key="row => row.id">
+                    <a-table-column title="名称">
+                        <template slot-scope="text, row">
+                            <span>[[ row.name ]]</span>
+                            <a-tag v-if="row.hasTemplateUpdates" color="purple" style="margin-left: 6px">有默认更新</a-tag>
+                        </template>
+                    </a-table-column>
                     <a-table-column title="类型">
                         <template slot-scope="text, row">
                             [[ row.groupLabel ]]
@@ -54,22 +59,76 @@
                         </template>
                     </a-table-column>
                     <a-table-column title="规则数量" data-index="ruleCount"></a-table-column>
-                    <a-table-column title="已生成执行规则">
+                    <a-table-column title="关联出口规则">
                         <template slot-scope="text, row">
-                            [[ row.snapshotCount || 0 ]]
+                            <span>[[ row.associationCount || 0 ]] 条</span>
+                            <a-button
+                                v-if="(row.associationCount || 0) > 0"
+                                type="link"
+                                size="small"
+                                style="padding: 0 4px;"
+                                @click="openAssociations(row)">
+                                查看关联
+                            </a-button>
                         </template>
                     </a-table-column>
                     <a-table-column title="操作">
                         <template slot-scope="text, row">
-                            <a-button size="small" type="primary" @click="manageGroup(row)">管理规则</a-button>
-                            <a-button size="small" style="margin-left: 8px" @click="toggleGroup(row)">
-                                [[ row.enabled ? '停用' : '启用' ]]
-                            </a-button>
-                            <a-button v-if="!row.builtin" size="small" type="danger" style="margin-left: 8px" @click="deleteGroup(row)">删除</a-button>
+                            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                                <a-button size="small" type="primary" @click="manageGroup(row)">管理规则</a-button>
+                                <a-button size="small" @click="toggleGroup(row)">
+                                    [[ row.enabled ? '停用' : '启用' ]]
+                                </a-button>
+                                <a-button v-if="!row.builtin" size="small" type="danger" @click="confirmDeleteGroup(row)">删除</a-button>
+                            </div>
                         </template>
                     </a-table-column>
                 </a-table>
             </a-card>
+
+            <a-modal
+                :title="assocModal.title"
+                :visible="assocModal.visible"
+                :footer="null"
+                :width="760"
+                @cancel="assocModal.visible = false">
+                <a-spin :spinning="assocModal.loading">
+                    <div v-if="!assocModal.items.length" style="color: rgba(0,0,0,0.45); padding: 12px 0;">
+                        当前规则组暂无关联的出口规则。
+                    </div>
+                    <a-table
+                        v-else
+                        :data-source="assocModal.items"
+                        :pagination="false"
+                        size="small"
+                        :scroll="{ x: 640, y: 360 }"
+                        :row-key="row => row.ruleId">
+                        <a-table-column title="入站">
+                            <template slot-scope="text, row">
+                                <div>[[ row.inboundName ]]</div>
+                                <div style="color: rgba(0,0,0,0.45); font-size: 12px;">
+                                    [[ row.inboundProtocol ]] : [[ row.inboundPort ]]
+                                    <a-tag v-if="row.inboundDisabled" color="default" style="margin-left: 4px">已停用</a-tag>
+                                </div>
+                            </template>
+                        </a-table-column>
+                        <a-table-column title="出口">
+                            <template slot-scope="text, row">
+                                <span>[[ row.egressName ]]</span>
+                                <a-tag v-if="row.egressInvalid" color="red" style="margin-left: 4px">出口异常</a-tag>
+                            </template>
+                        </a-table-column>
+                        <a-table-column title="规则标签" data-index="trafficLabel"></a-table-column>
+                        <a-table-column title="同步状态">
+                            <template slot-scope="text, row">
+                                <a-tag :color="row.syncState === 'live' ? 'blue' : 'orange'">
+                                    [[ row.syncStateLabel || row.syncState ]]
+                                </a-tag>
+                            </template>
+                        </a-table-column>
+                    </a-table>
+                </a-spin>
+            </a-modal>
         </a-layout-content>
     </a-layout>
 </a-layout>
@@ -87,6 +146,13 @@
             siderDrawer,
             groups: [],
             form: defaultGroupForm(),
+            deletingGroupId: 0,
+            assocModal: {
+                visible: false,
+                loading: false,
+                title: '关联出口规则',
+                items: [],
+            },
         },
         methods: {
             async loadGroups() {
@@ -104,6 +170,23 @@
                 this.$message.success('规则组已创建');
                 location.href = `${basePath}n5/simple/traffic-rules/${msg.obj.id}`;
             },
+            manageGroup(row) {
+                location.href = `${basePath}n5/simple/traffic-rules/${row.id}`;
+            },
+            async openAssociations(row) {
+                this.assocModal.visible = true;
+                this.assocModal.loading = true;
+                this.assocModal.title = `关联出口规则 — ${row.name}`;
+                this.assocModal.items = [];
+                try {
+                    const msg = await HttpUtil.get(`/n5/api/simple/traffic-rule-group/${row.id}/associations`);
+                    if (msg.success) {
+                        this.assocModal.items = msg.obj || [];
+                    }
+                } finally {
+                    this.assocModal.loading = false;
+                }
+            },
             async toggleGroup(row) {
                 const action = row.enabled ? 'disable' : 'enable';
                 const msg = await HttpUtil.post(`/n5/api/simple/traffic-rule-group/${action}/${row.id}`, {});
@@ -113,19 +196,34 @@
                 this.$message.success('规则组状态已更新');
                 await this.loadGroups();
             },
-            async deleteGroup(row) {
-                if (row.deleteHint) {
-                    this.$message.info(row.deleteHint);
-                }
-                const msg = await HttpUtil.post(`/n5/api/simple/traffic-rule-group/delete/${row.id}`, {});
-                if (!msg.success) {
+            confirmDeleteGroup(row) {
+                if (!row || this.deletingGroupId === row.id) {
                     return;
                 }
-                this.$message.success('规则组已删除');
-                await this.loadGroups();
+                this.$confirm({
+                    title: '确定删除该分流规则组？',
+                    content: `将删除自定义规则组「${row.name}」（共 ${row.ruleCount || 0} 条规则）。如仍有关联的出口规则，系统将拒绝删除。`,
+                    okText: '删除',
+                    okType: 'danger',
+                    cancelText: '取消',
+                    onOk: () => this.deleteGroup(row),
+                });
             },
-            manageGroup(row) {
-                location.href = `${basePath}n5/simple/traffic-rules/${row.id}`;
+            async deleteGroup(row) {
+                if (this.deletingGroupId === row.id) {
+                    return;
+                }
+                this.deletingGroupId = row.id;
+                try {
+                    const msg = await HttpUtil.post(`/n5/api/simple/traffic-rule-group/delete/${row.id}`, {});
+                    if (!msg.success) {
+                        return;
+                    }
+                    this.$message.success('规则组已删除');
+                    await this.loadGroups();
+                } finally {
+                    this.deletingGroupId = 0;
+                }
             },
             openSimpleRules() {
                 location.href = `${basePath}n5/simple/rules`;

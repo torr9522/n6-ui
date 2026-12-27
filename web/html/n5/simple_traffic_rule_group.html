@@ -11,33 +11,61 @@
                 <a-breadcrumb-item>[[ group ? group.name : '管理规则' ]]</a-breadcrumb-item>
             </a-breadcrumb>
 
+            <a-alert
+                v-if="group"
+                type="info"
+                show-icon
+                style="margin-bottom: 16px;"
+                :message="`当前规则组共关联 ${group.associationCount || 0} 条出口规则（自动联动 ${group.liveAssociationCount || 0} 条）。在下方增删改域名后，请点击“保存并应用”一次性同步生效。`">
+            </a-alert>
+
             <a-card v-if="group" title="规则组">
                 <a-row :gutter="12" type="flex" align="middle">
-                    <a-col :xs="24" :md="10">
+                    <a-col :xs="24" :md="9">
                         <a-form-item label="规则组名称">
-                            <a-input v-model.trim="group.name"></a-input>
+                            <a-input v-model.trim="draftName" @change="markDirty"></a-input>
                         </a-form-item>
                     </a-col>
-                    <a-col :xs="24" :md="6">
-                        <a-form-item label="状态">
-                            <a-tag :color="group.enabled ? 'green' : 'default'">[[ group.enabled ? '启用' : '停用' ]]</a-tag>
-                            <a-button size="small" style="margin-left: 8px" @click="toggleGroup">
-                                [[ group.enabled ? '停用' : '启用' ]]
+                    <a-col :xs="24" :md="7">
+                        <a-form-item label="状态与关联">
+                            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                                <a-tag :color="group.enabled ? 'green' : 'default'">[[ group.enabled ? '启用' : '停用' ]]</a-tag>
+                                <a-button size="small" @click="toggleGroup">
+                                    [[ group.enabled ? '停用' : '启用' ]]
+                                </a-button>
+                                <a-button size="small" @click="openAssociations">
+                                    查看关联 ([[ group.associationCount || 0 ]])
+                                </a-button>
+                            </div>
+                        </a-form-item>
+                    </a-col>
+                    <a-col :xs="24" :md="8">
+                        <div style="display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;">
+                            <a-button @click="backToGroups">返回分流规则</a-button>
+                            <a-button v-if="group.builtin" @click="openTemplateUpdates">
+                                检查默认规则更新
+                                <a-badge v-if="group.hasTemplateUpdates" dot style="margin-left: 4px;"></a-badge>
                             </a-button>
-                        </a-form-item>
-                    </a-col>
-                    <a-col :xs="24" :md="8" style="text-align: right;">
-                        <a-button @click="backToGroups">返回分流规则</a-button>
-                        <a-button type="primary" style="margin-left: 8px" @click="saveGroupName">保存名称</a-button>
+                        </div>
                     </a-col>
                 </a-row>
             </a-card>
 
             <a-card v-if="group" title="域名规则" style="margin-top: 16px;">
-                <div style="margin-bottom: 12px; text-align: right;">
-                    <a-button type="primary" @click="openAddRule">+ 添加域名规则</a-button>
+                <div style="margin-bottom: 12px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;">
+                    <div>
+                        <a-tag v-if="dirty" color="orange">存在未保存修改（点击“保存并应用”后生效）</a-tag>
+                        <span v-else style="color: rgba(0, 0, 0, 0.45); font-size: 13px;">共 [[ draftRules.length ]] 条规则</span>
+                    </div>
+                    <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                        <a-button @click="openAddRule">+ 添加域名规则</a-button>
+                        <a-button v-if="dirty" @click="discardDraft">取消修改</a-button>
+                        <a-button type="primary" :loading="previewing" :disabled="!dirty" @click="openSavePreview">
+                            保存并应用
+                        </a-button>
+                    </div>
                 </div>
-                <a-table :data-source="group.rules || []" :pagination="false" :row-key="row => row.id">
+                <a-table :data-source="draftRules" :pagination="false" :scroll="{ x: 640 }" :row-key="row => row._key">
                     <a-table-column title="匹配方式">
                         <template slot-scope="text, row">
                             <span>[[ matchModeLabel(row.matchMode) ]]</span>
@@ -52,19 +80,23 @@
                     </a-table-column>
                     <a-table-column title="操作">
                         <template slot-scope="text, row">
-                            <a-button size="small" @click="openEditRule(row)">编辑</a-button>
-                            <a-button size="small" type="danger" style="margin-left: 8px" @click="confirmDeleteRule(row)">删除</a-button>
+                            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                                <a-button size="small" @click="openEditRule(row)">编辑</a-button>
+                                <a-button size="small" @click="toggleDraftRule(row)">[[ row.enabled ? '停用' : '启用' ]]</a-button>
+                                <a-button size="small" type="danger" @click="confirmDeleteDraftRule(row)">删除</a-button>
+                            </div>
                         </template>
                     </a-table-column>
                 </a-table>
             </a-card>
 
+            <!-- Local draft add/edit domain modal -->
             <a-modal
-                :title="ruleModal.editingId ? '编辑域名规则' : '添加域名规则'"
+                :title="ruleModal.editingKey ? '编辑域名规则' : '添加域名规则'"
                 :visible="ruleModal.visible"
-                @ok="saveRule"
+                @ok="applyRuleDraft"
                 @cancel="closeRuleModal"
-                :ok-text="ruleModal.editingId ? '保存' : '添加'"
+                :ok-text="ruleModal.editingKey ? '确定' : '添加到列表'"
                 cancel-text="取消">
                 <a-form layout="vertical">
                     <a-form-item label="匹配方式">
@@ -81,11 +113,162 @@
                     <a-alert type="info" show-icon :message="matchModeHelp(ruleModal.matchMode)"></a-alert>
                 </a-form>
             </a-modal>
+
+            <!-- Save & Apply impact confirmation modal -->
+            <a-modal
+                title="确认保存并同步出口规则"
+                :visible="saveModal.visible"
+                :confirm-loading="saving"
+                :width="680"
+                ok-text="确认保存并应用"
+                cancel-text="取消"
+                @ok="confirmSaveBatch"
+                @cancel="saveModal.visible = false">
+                <div v-if="saveModal.preview" style="max-height: 60vh; overflow-y: auto; padding-right: 4px;">
+                    <div style="margin-bottom: 12px;">
+                        <a-tag color="green">新增 [[ (saveModal.preview.diff.added || []).length ]] 条</a-tag>
+                        <a-tag color="blue">修改 [[ (saveModal.preview.diff.modified || []).length ]] 条</a-tag>
+                        <a-tag color="red">删除 [[ (saveModal.preview.diff.deleted || []).length ]] 条</a-tag>
+                        <a-tag color="orange">启停 [[ (saveModal.preview.diff.toggled || []).length ]] 条</a-tag>
+                    </div>
+                    <div v-if="saveModal.preview.diff.added && saveModal.preview.diff.added.length" style="margin-bottom: 8px; font-size: 13px;">
+                        <strong>新增：</strong>[[ saveModal.preview.diff.added.join('、') ]]
+                    </div>
+                    <div v-if="saveModal.preview.diff.modified && saveModal.preview.diff.modified.length" style="margin-bottom: 8px; font-size: 13px;">
+                        <strong>修改：</strong>[[ saveModal.preview.diff.modified.join('、') ]]
+                    </div>
+                    <div v-if="saveModal.preview.diff.deleted && saveModal.preview.diff.deleted.length" style="margin-bottom: 8px; font-size: 13px;">
+                        <strong>删除：</strong>[[ saveModal.preview.diff.deleted.join('、') ]]
+                    </div>
+                    <div v-if="saveModal.preview.diff.toggled && saveModal.preview.diff.toggled.length" style="margin-bottom: 8px; font-size: 13px;">
+                        <strong>启停变化：</strong>[[ saveModal.preview.diff.toggled.join('、') ]]
+                    </div>
+                    <a-alert
+                        v-if="saveModal.preview.fallbackWarning"
+                        type="warning"
+                        show-icon
+                        style="margin: 10px 0;"
+                        :message="saveModal.preview.fallbackWarning">
+                    </a-alert>
+                    <a-alert
+                        v-if="saveModal.preview.hasConflicts && saveModal.preview.conflicts && saveModal.preview.conflicts.length"
+                        type="warning"
+                        show-icon
+                        style="margin: 10px 0;"
+                        :message="`检测到 ${saveModal.preview.conflicts.length} 条跨入站规则重叠，保存后将按优先级生效`">
+                        <template slot="description">
+                            <div v-for="(c, idx) in saveModal.preview.conflicts" :key="idx" style="font-size: 12px;">
+                                • [[ c.inboundName ]]（[[ c.egressName ]]）：[[ c.message ]]
+                            </div>
+                        </template>
+                    </a-alert>
+                    <div style="margin-top: 12px;">
+                        <strong>将同步更新的出口规则（[[ (saveModal.preview.affectedAssociations || []).length ]] 条）：</strong>
+                        <span v-if="saveModal.preview.skippedSnapshots > 0" style="color: rgba(0,0,0,0.45); font-size: 12px; margin-left: 6px;">
+                            （另有 [[ saveModal.preview.skippedSnapshots ]] 条历史未同步快照不会被自动覆盖）
+                        </span>
+                    </div>
+                    <div v-if="!saveModal.preview.affectedAssociations || !saveModal.preview.affectedAssociations.length" style="color: rgba(0,0,0,0.45); margin-top: 6px;">
+                        当前没有关联的出口规则，仅更新规则组本身。
+                    </div>
+                    <ul v-else style="margin-top: 6px; padding-left: 18px; max-height: 200px; overflow-y: auto;">
+                        <li v-for="item in saveModal.preview.affectedAssociations" :key="item.ruleId">
+                            [[ item.inboundName ]]（[[ item.inboundProtocol ]]:[[ item.inboundPort ]]）→ [[ item.egressName ]]
+                            <a-tag v-if="item.inboundDisabled" size="small">入站已停用</a-tag>
+                            <a-tag v-if="item.egressInvalid" color="red" size="small">出口异常</a-tag>
+                        </li>
+                    </ul>
+                </div>
+            </a-modal>
+
+            <!-- Associations modal -->
+            <a-modal
+                title="关联出口规则"
+                :visible="assocModal.visible"
+                :footer="null"
+                :width="760"
+                @cancel="assocModal.visible = false">
+                <a-spin :spinning="assocModal.loading">
+                    <div v-if="!assocModal.items.length" style="color: rgba(0,0,0,0.45); padding: 12px 0;">
+                        当前规则组暂无关联的出口规则。
+                    </div>
+                    <a-table
+                        v-else
+                        :data-source="assocModal.items"
+                        :pagination="false"
+                        size="small"
+                        :scroll="{ x: 640, y: 360 }"
+                        :row-key="row => row.ruleId">
+                        <a-table-column title="入站">
+                            <template slot-scope="text, row">
+                                [[ row.inboundName ]] ([[ row.inboundProtocol ]]:[[ row.inboundPort ]])
+                            </template>
+                        </a-table-column>
+                        <a-table-column title="出口">
+                            <template slot-scope="text, row">
+                                [[ row.egressName ]]
+                                <a-tag v-if="row.egressInvalid" color="red" style="margin-left: 4px">异常</a-tag>
+                            </template>
+                        </a-table-column>
+                        <a-table-column title="同步状态">
+                            <template slot-scope="text, row">
+                                <a-tag :color="row.syncState === 'live' ? 'blue' : 'orange'">
+                                    [[ row.syncStateLabel || row.syncState ]]
+                                </a-tag>
+                            </template>
+                        </a-table-column>
+                    </a-table>
+                </a-spin>
+            </a-modal>
+
+            <!-- Builtin template updates modal -->
+            <a-modal
+                title="检查默认规则更新"
+                :visible="templateModal.visible"
+                :confirm-loading="templateModal.applying"
+                :width="640"
+                :ok-button-props="{ props: { disabled: !templateModal.selected.length } }"
+                ok-text="追加所选规则并同步"
+                cancel-text="关闭"
+                @ok="applyTemplateUpdates"
+                @cancel="templateModal.visible = false">
+                <a-spin :spinning="templateModal.loading">
+                    <div v-if="templateModal.data">
+                        <div v-if="!templateModal.data.hasUpdates">
+                            <a-alert type="success" show-icon message="当前规则组已包含全部内置默认规则，无需更新。"></a-alert>
+                        </div>
+                        <div v-else>
+                            <a-alert
+                                type="info"
+                                show-icon
+                                style="margin-bottom: 12px;"
+                                :message="`发现 ${templateModal.data.missingRules.length} 条新增内置默认域名。仅会追加勾选的域名，不会覆盖或删除您已自定义的规则；应用后将自动同步 ${templateModal.data.affectedLive} 条自动联动出口规则。`">
+                            </a-alert>
+                            <div style="margin-bottom: 8px;">
+                                <a-button size="small" @click="selectAllTemplateUpdates">全选</a-button>
+                                <a-button size="small" style="margin-left: 6px" @click="templateModal.selected = []">全不选</a-button>
+                            </div>
+                            <div style="max-height: 280px; overflow-y: auto; border: 1px solid #f0f0f0; padding: 8px 12px; border-radius: 4px;">
+                                <a-checkbox-group v-model="templateModal.selected" style="width: 100%;">
+                                    <div v-for="item in templateModal.data.missingRules" :key="item.displayValue" style="margin-bottom: 6px;">
+                                        <a-checkbox :value="item.displayValue">
+                                            <span>[[ item.matchValue ]]</span>
+                                            <a-tag style="margin-left: 6px;">[[ matchModeLabel(item.matchMode) ]]</a-tag>
+                                        </a-checkbox>
+                                    </div>
+                                </a-checkbox-group>
+                            </div>
+                        </div>
+                    </div>
+                </a-spin>
+            </a-modal>
         </a-layout-content>
     </a-layout>
 </a-layout>
 {{template "js" .}}
 <script>
+    let draftSeq = 1;
+
     const app = new Vue({
         el: '#app',
         delimiters: ['[[', ']]'],
@@ -93,11 +276,32 @@
             siderDrawer,
             group: null,
             groupId: 0,
+            draftName: '',
+            draftRules: [],
+            dirty: false,
+            previewing: false,
+            saving: false,
             ruleModal: {
                 visible: false,
-                editingId: 0,
+                editingKey: '',
                 matchMode: 'suffix',
                 value: '',
+            },
+            saveModal: {
+                visible: false,
+                preview: null,
+            },
+            assocModal: {
+                visible: false,
+                loading: false,
+                items: [],
+            },
+            templateModal: {
+                visible: false,
+                loading: false,
+                applying: false,
+                data: null,
+                selected: [],
             },
         },
         methods: {
@@ -106,12 +310,33 @@
                 const value = parseInt(parts[parts.length - 1], 10);
                 this.groupId = Number.isNaN(value) ? 0 : value;
             },
+            syncDraftFromGroup() {
+                if (!this.group) {
+                    return;
+                }
+                this.draftName = this.group.name || '';
+                this.draftRules = (this.group.rules || []).map(r => ({
+                    _key: `id-${r.id}`,
+                    id: r.id,
+                    matchMode: r.matchMode || 'suffix',
+                    matchValue: r.matchValue || '',
+                    enabled: r.enabled !== false,
+                }));
+                this.dirty = false;
+            },
+            markDirty() {
+                this.dirty = true;
+            },
+            discardDraft() {
+                this.syncDraftFromGroup();
+            },
             async loadGroup() {
                 const msg = await HttpUtil.get(`/n5/api/simple/traffic-rule-group/${this.groupId}`);
                 if (!msg.success) {
                     return;
                 }
                 this.group = msg.obj;
+                this.syncDraftFromGroup();
             },
             matchModeLabel(mode) {
                 const labels = {
@@ -134,22 +359,33 @@
                 }
                 return '匹配当前域名以及所有子域名。例如 example.com 会匹配 example.com、www.example.com、api.example.com。';
             },
-            domainPayload() {
+            formatDomain(mode, value) {
                 const prefixes = {
                     exact: 'full:',
                     suffix: 'domain:',
                     keyword: 'keyword:',
                     regexp: 'regexp:',
                 };
-                return `${prefixes[this.ruleModal.matchMode] || 'domain:'}${this.ruleModal.value}`;
+                return `${prefixes[mode] || 'domain:'}${String(value || '').trim()}`;
+            },
+            buildBatchPayload() {
+                return {
+                    name: this.draftName,
+                    expectedUpdatedAt: this.group ? this.group.updatedAt : 0,
+                    rules: this.draftRules.map(r => ({
+                        id: r.id || 0,
+                        domain: this.formatDomain(r.matchMode, r.matchValue),
+                        enabled: !!r.enabled,
+                    })),
+                };
             },
             openAddRule() {
-                this.ruleModal = { visible: true, editingId: 0, matchMode: 'suffix', value: '' };
+                this.ruleModal = { visible: true, editingKey: '', matchMode: 'suffix', value: '' };
             },
             openEditRule(row) {
                 this.ruleModal = {
                     visible: true,
-                    editingId: row.id,
+                    editingKey: row._key,
                     matchMode: row.matchMode || 'suffix',
                     value: row.matchValue || '',
                 };
@@ -157,49 +393,168 @@
             closeRuleModal() {
                 this.ruleModal.visible = false;
             },
-            async saveRule() {
+            applyRuleDraft() {
+                const val = String(this.ruleModal.value || '').trim();
+                if (!val) {
+                    this.$message.error('请输入域名');
+                    return;
+                }
+                if (this.ruleModal.editingKey) {
+                    const target = this.draftRules.find(r => r._key === this.ruleModal.editingKey);
+                    if (target) {
+                        target.matchMode = this.ruleModal.matchMode;
+                        target.matchValue = val;
+                    }
+                } else {
+                    this.draftRules.push({
+                        _key: `new-${draftSeq++}`,
+                        id: 0,
+                        matchMode: this.ruleModal.matchMode,
+                        matchValue: val,
+                        enabled: true,
+                    });
+                }
+                this.dirty = true;
+                this.closeRuleModal();
+            },
+            toggleDraftRule(row) {
+                row.enabled = !row.enabled;
+                this.dirty = true;
+            },
+            confirmDeleteDraftRule(row) {
+                this.$confirm({
+                    title: '从待保存列表中移除该规则？',
+                    content: `${this.matchModeLabel(row.matchMode)}：${row.matchValue}（点击“保存并应用”后才会写入数据库并同步出口规则）`,
+                    okText: '移除',
+                    okType: 'danger',
+                    cancelText: '取消',
+                    onOk: () => {
+                        this.draftRules = this.draftRules.filter(r => r._key !== row._key);
+                        this.dirty = true;
+                    },
+                });
+            },
+            async postJSON(url, payload) {
+                try {
+                    const resp = await fetch(url, {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: {
+                            'Content-Type': 'application/json; charset=UTF-8',
+                            'X-Requested-With': 'XMLHttpRequest',
+                        },
+                        body: JSON.stringify(payload),
+                    });
+                    const data = await resp.json();
+                    const msg = (data && typeof data === 'object' && Object.prototype.hasOwnProperty.call(data, 'success'))
+                        ? data
+                        : { success: resp.ok, msg: '', obj: data };
+                    if (msg.msg) {
+                        if (msg.success) {
+                            this.$message.success(msg.msg);
+                        } else {
+                            this.$message.error(msg.msg);
+                        }
+                    }
+                    return msg;
+                } catch (err) {
+                    const errMsg = err && err.message ? err.message : String(err);
+                    this.$message.error(errMsg);
+                    return { success: false, msg: errMsg, obj: null };
+                }
+            },
+            async openSavePreview() {
+                if (!this.group || this.previewing) {
+                    return;
+                }
+                this.previewing = true;
+                try {
+                    const msg = await this.postJSON(`/n5/api/simple/traffic-rule-group/${this.group.id}/preview-save`, this.buildBatchPayload());
+                    if (!msg.success || !msg.obj) {
+                        return;
+                    }
+                    this.saveModal.preview = msg.obj;
+                    this.saveModal.visible = true;
+                } finally {
+                    this.previewing = false;
+                }
+            },
+            async confirmSaveBatch() {
+                if (!this.group || this.saving) {
+                    return;
+                }
+                this.saving = true;
+                try {
+                    const msg = await this.postJSON(`/n5/api/simple/traffic-rule-group/${this.group.id}/save`, this.buildBatchPayload());
+                    if (!msg.success) {
+                        return;
+                    }
+                    this.saveModal.visible = false;
+                    const synced = (msg.obj && msg.obj.syncedCount) || 0;
+                    this.$message.success(synced > 0 ? `已保存并同步 ${synced} 条出口规则，等待自动应用` : '规则组已保存');
+                    await this.loadGroup();
+                } finally {
+                    this.saving = false;
+                }
+            },
+            async openAssociations() {
                 if (!this.group) {
                     return;
                 }
-                const payload = { groupId: this.group.id, domain: this.domainPayload() };
-                const url = this.ruleModal.editingId
-                    ? `/n5/api/simple/traffic-rule/update/${this.ruleModal.editingId}`
-                    : '/n5/api/simple/traffic-rule/add';
-                const msg = await HttpUtil.post(url, payload);
-                if (!msg.success) {
+                this.assocModal.visible = true;
+                this.assocModal.loading = true;
+                this.assocModal.items = [];
+                try {
+                    const msg = await HttpUtil.get(`/n5/api/simple/traffic-rule-group/${this.group.id}/associations`);
+                    if (msg.success) {
+                        this.assocModal.items = msg.obj || [];
+                    }
+                } finally {
+                    this.assocModal.loading = false;
+                }
+            },
+            async openTemplateUpdates() {
+                if (!this.group) {
                     return;
                 }
-                this.$message.success(this.ruleModal.editingId ? '规则已更新' : '规则已添加');
-                this.closeRuleModal();
-                await this.loadGroup();
+                this.templateModal.visible = true;
+                this.templateModal.loading = true;
+                this.templateModal.data = null;
+                this.templateModal.selected = [];
+                try {
+                    const msg = await HttpUtil.get(`/n5/api/simple/traffic-rule-group/${this.group.id}/template-updates`);
+                    if (msg.success && msg.obj) {
+                        this.templateModal.data = msg.obj;
+                        this.templateModal.selected = (msg.obj.missingRules || []).map(item => item.displayValue);
+                    }
+                } finally {
+                    this.templateModal.loading = false;
+                }
             },
-            confirmDeleteRule(row) {
-                this.$confirm({
-                    title: '确定删除该规则？',
-                    content: `${this.matchModeLabel(row.matchMode)}：${row.matchValue}`,
-                    okText: '删除',
-                    okType: 'danger',
-                    cancelText: '取消',
-                    onOk: () => this.deleteRule(row),
-                });
+            selectAllTemplateUpdates() {
+                if (this.templateModal.data && this.templateModal.data.missingRules) {
+                    this.templateModal.selected = this.templateModal.data.missingRules.map(item => item.displayValue);
+                }
             },
-            async deleteRule(row) {
-                const msg = await HttpUtil.post(`/n5/api/simple/traffic-rule/delete/${row.id}`, {
-                    groupId: this.group.id,
-                });
-                if (!msg.success) {
+            async applyTemplateUpdates() {
+                if (!this.group || !this.templateModal.selected.length || this.templateModal.applying) {
                     return;
                 }
-                this.$message.success('规则已删除');
-                await this.loadGroup();
-            },
-            async saveGroupName() {
-                const msg = await HttpUtil.post(`/n5/api/simple/traffic-rule-group/update/${this.group.id}`, { name: this.group.name });
-                if (!msg.success) {
-                    return;
+                this.templateModal.applying = true;
+                try {
+                    const msg = await this.postJSON(`/n5/api/simple/traffic-rule-group/${this.group.id}/apply-template-updates`, {
+                        domains: this.templateModal.selected,
+                    });
+                    if (!msg.success) {
+                        return;
+                    }
+                    this.templateModal.visible = false;
+                    const synced = (msg.obj && msg.obj.syncedCount) || 0;
+                    this.$message.success(synced > 0 ? `已追加默认规则并同步 ${synced} 条出口规则` : '已追加所选默认规则');
+                    await this.loadGroup();
+                } finally {
+                    this.templateModal.applying = false;
                 }
-                this.$message.success('规则组名称已保存');
-                await this.loadGroup();
             },
             async toggleGroup() {
                 const action = this.group.enabled ? 'disable' : 'enable';
@@ -211,6 +566,18 @@
                 await this.loadGroup();
             },
             backToGroups() {
+                if (this.dirty) {
+                    this.$confirm({
+                        title: '存在未保存修改',
+                        content: '离开页面将丢失当前未保存的域名规则草稿，是否确认离开？',
+                        okText: '离开',
+                        cancelText: '继续编辑',
+                        onOk: () => {
+                            location.href = `${basePath}n5/simple/traffic-rules`;
+                        },
+                    });
+                    return;
+                }
                 location.href = `${basePath}n5/simple/traffic-rules`;
             },
         },

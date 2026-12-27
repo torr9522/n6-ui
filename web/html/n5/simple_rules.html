@@ -7,7 +7,7 @@
     <a-layout id="content-layout">
         <a-layout-content style="margin: 24px 16px;">
             <a-card title="n6-ui 分流状态" style="margin-bottom: 16px;">
-                <a-row type="flex" justify="space-between" align="middle">
+                <a-row type="flex" justify="space-between" align="middle" :gutter="8">
                     <a-col>
                         <a-tag :color="n5Enabled ? 'green' : 'default'">
                             [[ n5Enabled ? 'enabled' : 'disabled' ]]
@@ -23,12 +23,12 @@
                     </a-col>
                 </a-row>
             </a-card>
-            <a-card title="添加出口规则">
+            <a-card :title="editingRuleId ? '编辑出口规则' : '添加出口规则'">
                 <a-alert
                     type="info"
                     show-icon
                     style="margin-bottom: 16px;"
-                    message="规则优先级：自定义域名 > 自定义规则组 > 内置分流 > 全部流量。自定义域名中，精确域名优先于域名及子域名，域名及子域名优先于域名关键词。">
+                    message="规则优先级：自定义域名 > 自定义规则组 > 内置分流 > 全部流量。通过规则组创建的出口规则会自动联动同步；修改各入站对应的出口彼此独立。">
                 </a-alert>
                 <a-form layout="vertical">
                     <a-row :gutter="12">
@@ -53,7 +53,7 @@
                         <a-col :xs="24" :sm="8">
                             <a-form-item label="出口">
                                 <a-select v-model="form.egressId" style="width: 100%">
-                                    <a-select-option v-for="item in egresses" :key="item.id" :value="item.id">
+                                    <a-select-option v-for="item in selectableEgresses" :key="item.id" :value="item.id">
                                         [[ item.name ]]
                                     </a-select-option>
                                 </a-select>
@@ -64,7 +64,7 @@
                         <a-col :xs="24" :sm="16">
                             <a-form-item label="规则组名称">
                                 <a-select v-model="form.groupId" style="width: 100%" placeholder="选择规则组名称" :disabled="!!editingRuleId">
-                                    <a-select-option v-for="item in customGroups" :key="item.id" :value="item.id">
+                                    <a-select-option v-for="item in editableCustomGroups" :key="item.id" :value="item.id">
                                         [[ item.name ]] ([[ item.ruleCount ]])
                                     </a-select-option>
                                 </a-select>
@@ -86,28 +86,35 @@
                             </a-form-item>
                         </a-col>
                         <a-col :xs="24" :sm="16">
-                            <a-form-item label="域名">
-                                <a-input v-model.trim="form.customDomain" placeholder="example.com"></a-input>
+                            <a-form-item label="自定义域名">
+                                <a-input v-model.trim="form.customDomain" placeholder="例如：openai.com"></a-input>
                             </a-form-item>
                         </a-col>
-                        <a-col :xs="24">
-                            <a-alert type="info" show-icon :message="matchModeHelp(form.customMatchMode)"></a-alert>
-                        </a-col>
                     </a-row>
-                    <a-button v-if="!editingRuleId" type="primary" @click="createRule">添加</a-button>
-                    <a-button v-else type="primary" @click="updateRule">保存</a-button>
-                    <a-button style="margin-left: 8px" @click="resetForm">重置</a-button>
-                    <a-button v-if="editingRuleId" style="margin-left: 8px" @click="cancelEdit">取消编辑</a-button>
-                    <a-button style="margin-left: 8px" @click="openSimpleEgress">返回出口</a-button>
-                    <a-button style="margin-left: 8px" @click="openTrafficRules">分流规则</a-button>
+                    <a-alert
+                        v-if="form.trafficType === 'custom-domain'"
+                        type="info"
+                        show-icon
+                        style="margin-bottom: 16px;"
+                        :message="matchModeHelp(form.customMatchMode)">
+                    </a-alert>
+                    <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                        <a-button v-if="!editingRuleId" type="primary" :loading="submitting" @click="createRule">添加</a-button>
+                        <a-button v-else type="primary" :loading="submitting" @click="updateRule">保存</a-button>
+                        <a-button @click="resetForm">重置</a-button>
+                        <a-button v-if="editingRuleId" @click="cancelEdit">取消编辑</a-button>
+                        <a-button @click="openSimpleEgress">返回出口</a-button>
+                        <a-button @click="openTrafficRules">分流规则</a-button>
+                    </div>
                 </a-form>
             </a-card>
 
             <a-card title="规则列表" style="margin-top: 16px;">
-                <a-table :data-source="rules" :pagination="false" :row-key="row => row.ruleId || row.id">
+                <a-table :data-source="rules" :pagination="false" :scroll="{ x: 760 }" :row-key="row => row.ruleId || row.id">
                     <a-table-column title="入口">
                         <template slot-scope="text, row">
-                            [[ row.inboundName ]]
+                            <span>[[ row.inboundName ]]</span>
+                            <a-tag v-if="row.inboundDisabled" color="default" style="margin-left: 4px">入站已停用</a-tag>
                         </template>
                     </a-table-column>
                     <a-table-column title="流量类型">
@@ -126,22 +133,43 @@
                             <span v-if="row.trafficType === 'group'">[[ row.groupName || ruleGroupName(row.groupId) || '未命名规则组' ]]</span>
                             <span v-else-if="row.trafficType === 'custom-domain'">自定义</span>
                             <span v-else>[[ row.trafficLabel ]]</span>
+                            <div style="margin-top: 4px;">
+                                <a-tag v-if="row.syncState === 'live'" color="blue">自动联动</a-tag>
+                                <a-tag v-else-if="row.syncState === 'snapshot_diverged'" color="orange">历史规则未同步</a-tag>
+                                <a-tag v-else-if="row.syncState === 'group_deleted'" color="red">原规则组已删除</a-tag>
+                                <a-tag v-else-if="row.syncState === 'legacy_snapshot'" color="gold">历史规则</a-tag>
+                            </div>
                         </template>
                     </a-table-column>
                     <a-table-column title="出口">
                         <template slot-scope="text, row">
-                            [[ row.egressName ]]
+                            <span>[[ row.egressName ]]</span>
+                            <div v-if="row.egressInvalid" style="margin-top: 4px;">
+                                <a-tag color="red">[[ row.egressStatus === 'deleted' ? '出口已删除（已拦截，不直连）' : '出口异常（已拦截，不直连）' ]]</a-tag>
+                            </div>
                         </template>
                     </a-table-column>
                     <a-table-column title="状态">
                         <template slot-scope="text, row">
-                            <a-tag :color="row.enabled ? 'green' : 'default'">[[ row.status ]]</a-tag>
+                            <a-tag :color="row.egressInvalid ? 'red' : (row.enabled ? 'green' : 'default')">
+                                [[ row.egressInvalid ? '出口异常' : row.status ]]
+                            </a-tag>
                         </template>
                     </a-table-column>
                     <a-table-column title="操作">
                         <template slot-scope="text, row">
-                            <a-button size="small" style="margin-right: 8px" @click="startEdit(row)">编辑</a-button>
-                            <a-button size="small" type="danger" @click="deleteRule(row)">删除</a-button>
+                            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                                <a-button size="small" @click="startEdit(row)">编辑</a-button>
+                                <a-button
+                                    v-if="row.syncState === 'snapshot_diverged' || row.syncState === 'legacy_snapshot'"
+                                    size="small"
+                                    type="primary"
+                                    ghost
+                                    @click="confirmSyncRule(row)">
+                                    同步为自动联动
+                                </a-button>
+                                <a-button size="small" type="danger" @click="confirmDeleteRule(row)">删除</a-button>
+                            </div>
                         </template>
                     </a-table-column>
                 </a-table>
@@ -173,12 +201,42 @@
             trafficTypes: [],
             form: defaultRuleForm(),
             editingRuleId: '',
+            editingRow: null,
             n5Enabled: false,
             n5StatusLoading: false,
+            submitting: false,
+            deletingRuleId: '',
         },
         computed: {
             customGroups() {
                 return (this.groups || []).filter(item => item.groupType === 'custom');
+            },
+            editableCustomGroups() {
+                const list = this.customGroups.slice();
+                if (this.editingRow && this.editingRow.trafficType === 'group' && this.editingRow.groupId > 0) {
+                    const exists = list.some(item => item.id === this.editingRow.groupId);
+                    if (!exists) {
+                        list.unshift({
+                            id: this.editingRow.groupId,
+                            name: `${this.editingRow.groupName || '已删除规则组'}（原规则组已删除）`,
+                            ruleCount: this.editingRow.ruleCount || 0,
+                        });
+                    }
+                }
+                return list;
+            },
+            selectableEgresses() {
+                const list = (this.egresses || []).slice();
+                if (this.editingRow && this.editingRow.egressId > 0) {
+                    const exists = list.some(item => item.id === this.editingRow.egressId);
+                    if (!exists) {
+                        list.unshift({
+                            id: this.editingRow.egressId,
+                            name: `${this.editingRow.egressName || ('出口 #' + this.editingRow.egressId)}（不可用，请更换）`,
+                        });
+                    }
+                }
+                return list;
             },
         },
         methods: {
@@ -214,6 +272,7 @@
             resetForm() {
                 this.form = defaultRuleForm();
                 this.editingRuleId = '';
+                this.editingRow = null;
                 if (this.inbounds.length > 0) {
                     this.form.inboundId = this.inbounds[0].id;
                 }
@@ -229,6 +288,7 @@
             },
             startEdit(row) {
                 this.editingRuleId = row.ruleId || '';
+                this.editingRow = row;
                 this.form = {
                     ruleId: row.ruleId || '',
                     inboundId: row.inboundId,
@@ -324,40 +384,93 @@
                 });
             },
             async createRule() {
-                if (this.editingRuleId) {
+                if (this.editingRuleId || this.submitting) {
                     return;
                 }
                 const payload = this.buildSubmitPayload();
                 if (!await this.confirmConflictIfNeeded(payload)) {
                     return;
                 }
-                const msg = await HttpUtil.post('/n5/api/simple/rule/add', payload);
-                if (msg.success) {
-                    this.$message.success('规则已保存，等待自动应用');
-                    await this.loadRules();
-                    this.resetForm();
+                this.submitting = true;
+                try {
+                    const msg = await HttpUtil.post('/n5/api/simple/rule/add', payload);
+                    if (msg.success) {
+                        this.$message.success('规则已保存，等待自动应用');
+                        await this.loadRules();
+                        this.resetForm();
+                    }
+                } finally {
+                    this.submitting = false;
                 }
             },
             async updateRule() {
-                if (!this.editingRuleId) {
+                if (!this.editingRuleId || this.submitting) {
                     return;
                 }
                 const payload = Object.assign(this.buildSubmitPayload(), { ruleId: this.editingRuleId });
                 if (!await this.confirmConflictIfNeeded(payload)) {
                     return;
                 }
-                const msg = await HttpUtil.post('/n5/api/simple/rule/update', payload);
-                if (msg.success) {
-                    this.$message.success('规则已更新，等待自动应用');
-                    await this.loadRules();
-                    this.resetForm();
+                this.submitting = true;
+                try {
+                    const msg = await HttpUtil.post('/n5/api/simple/rule/update', payload);
+                    if (msg.success) {
+                        this.$message.success('规则已更新，等待自动应用');
+                        await this.loadRules();
+                        this.resetForm();
+                    }
+                } finally {
+                    this.submitting = false;
                 }
             },
-            async deleteRule(row) {
-                const msg = await HttpUtil.post('/n5/api/simple/rule/delete', { ruleId: row.ruleId || '', id: row.id });
+            confirmSyncRule(row) {
+                this.$confirm({
+                    title: '同步为自动联动规则？',
+                    content: `将把入站「${row.inboundName}」的「${row.groupName || row.trafficLabel}」更新为当前规则组的最新域名列表，并在后续随规则组自动同步。出口「${row.egressName}」保持不变。`,
+                    okText: '确认同步',
+                    cancelText: '取消',
+                    onOk: () => this.syncRuleToGroup(row),
+                });
+            },
+            async syncRuleToGroup(row) {
+                const msg = await HttpUtil.post('/n5/api/simple/rule/sync-group', {
+                    ruleId: row.ruleId || '',
+                    targetGroupId: row.groupId || 0,
+                });
                 if (msg.success) {
-                    this.$message.success('规则已删除，等待自动应用');
+                    this.$message.success('已同步为自动联动，等待自动应用');
                     await this.loadRules();
+                }
+            },
+            confirmDeleteRule(row) {
+                const key = row.ruleId || String(row.id);
+                if (this.deletingRuleId === key) {
+                    return;
+                }
+                const targetDesc = row.groupName ? `${row.trafficLabel}（${row.groupName}）` : (row.customDomain ? `${row.trafficLabel}（${this.customDomainValue(row.customDomain)}）` : row.trafficLabel);
+                this.$confirm({
+                    title: '确定删除该出口规则？',
+                    content: `入站「${row.inboundName}」的「${targetDesc} → ${row.egressName}」将被删除。删除后对应流量将恢复该入站的默认出口或直连。`,
+                    okText: '删除',
+                    okType: 'danger',
+                    cancelText: '取消',
+                    onOk: () => this.deleteRule(row),
+                });
+            },
+            async deleteRule(row) {
+                const key = row.ruleId || String(row.id);
+                if (this.deletingRuleId === key) {
+                    return;
+                }
+                this.deletingRuleId = key;
+                try {
+                    const msg = await HttpUtil.post('/n5/api/simple/rule/delete', { ruleId: row.ruleId || '', id: row.id });
+                    if (msg.success) {
+                        this.$message.success('规则已删除，等待自动应用');
+                        await this.loadRules();
+                    }
+                } finally {
+                    this.deletingRuleId = '';
                 }
             },
             async updateN5Status(enabled) {
