@@ -3,14 +3,16 @@ package n5
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"regexp"
+	"strings"
 	"github.com/torr9522/n6-ui/database"
 	legacyModel "github.com/torr9522/n6-ui/database/model"
 	n5model "github.com/torr9522/n6-ui/database/model/n5"
 	"github.com/torr9522/n6-ui/util/common"
 	ssservice "github.com/torr9522/n6-ui/web/service/shadowsocks"
-	"net"
-	"regexp"
-	"strings"
+
+	"gorm.io/gorm"
 )
 
 const (
@@ -95,6 +97,10 @@ func validateLabelType(labelType string) error {
 }
 
 func validateTarget(targetType string, targetId int) error {
+	return validateTargetTx(database.GetDB(), targetType, targetId)
+}
+
+func validateTargetTx(db *gorm.DB, targetType string, targetId int) error {
 	targetType = normalizeTargetType(targetType)
 	if targetType == "" {
 		return common.NewError("target type is required")
@@ -102,24 +108,32 @@ func validateTarget(targetType string, targetId int) error {
 	if targetId <= 0 {
 		return common.NewError("target id is required")
 	}
+	if db == nil {
+		db = database.GetDB()
+	}
 
-	db := database.GetDB()
 	switch targetType {
 	case targetTypeEgress:
-		var count int64
-		if err := db.Model(&n5model.Egress{}).Where("id = ?", targetId).Count(&count).Error; err != nil {
+		record := &n5model.Egress{}
+		if err := db.Model(&n5model.Egress{}).Where("id = ?", targetId).First(record).Error; err != nil {
+			if database.IsNotFound(err) {
+				return common.NewError("egress not found")
+			}
 			return err
 		}
-		if count == 0 {
-			return common.NewError("egress not found")
+		if !record.Enabled {
+			return common.NewError("目标出口已停用，请先启用后再绑定")
 		}
 	case targetTypePool:
-		var count int64
-		if err := db.Model(&n5model.EgressPool{}).Where("id = ?", targetId).Count(&count).Error; err != nil {
+		record := &n5model.EgressPool{}
+		if err := db.Model(&n5model.EgressPool{}).Where("id = ?", targetId).First(record).Error; err != nil {
+			if database.IsNotFound(err) {
+				return common.NewError("egress pool not found")
+			}
 			return err
 		}
-		if count == 0 {
-			return common.NewError("egress pool not found")
+		if !record.Enabled {
+			return common.NewError("目标出口池已停用，请先启用后再绑定")
 		}
 	default:
 		return common.NewError("unknown target type")
@@ -255,7 +269,13 @@ func resolveTargetTag(targetType string, targetId int, egresses map[int]*n5model
 }
 
 func getInboundByID(inboundId int) (*legacyModel.Inbound, error) {
-	db := database.GetDB()
+	return getInboundByIDTx(database.GetDB(), inboundId)
+}
+
+func getInboundByIDTx(db *gorm.DB, inboundId int) (*legacyModel.Inbound, error) {
+	if db == nil {
+		db = database.GetDB()
+	}
 	inbound := &legacyModel.Inbound{}
 	if err := db.Model(&legacyModel.Inbound{}).Where("id = ?", inboundId).First(inbound).Error; err != nil {
 		return nil, err

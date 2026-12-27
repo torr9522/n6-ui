@@ -314,6 +314,7 @@ func InitDB(dbPath string) error {
 	if err != nil {
 		return err
 	}
+	_ = db.Exec("PRAGMA busy_timeout = 5000;").Error
 
 	err = initUser()
 	if err != nil {

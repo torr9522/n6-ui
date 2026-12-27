@@ -388,12 +388,14 @@ func (s *InboundService) AddInbounds(inbounds []*model.Inbound) error {
 }
 
 func (s *InboundService) DelInbound(id int) error {
-	db := database.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := cleanupN5SimpleExecutionStateForInbound(tx, id); err != nil {
-			return err
-		}
-		return tx.Delete(model.Inbound{}, id).Error
+	return database.WithWriteLock(func() error {
+		db := database.GetDB()
+		return db.Transaction(func(tx *gorm.DB) error {
+			if err := cleanupN5SimpleExecutionStateForInbound(tx, id); err != nil {
+				return err
+			}
+			return tx.Delete(model.Inbound{}, id).Error
+		})
 	})
 }
 

@@ -4,14 +4,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"sort"
+	"strings"
 	"github.com/torr9522/n6-ui/database"
 	legacyModel "github.com/torr9522/n6-ui/database/model"
 	n5model "github.com/torr9522/n6-ui/database/model/n5"
 	"github.com/torr9522/n6-ui/logger"
+
 	"gorm.io/gorm"
-	"sort"
-	"strings"
 )
+
+const InvalidTargetBlockOutboundTag = "n5-invalid-target-block"
 
 type XrayExtService struct {
 }
@@ -27,7 +30,12 @@ func (s *XrayExtService) GenerateOutboundFragments() ([]map[string]interface{}, 
 	for _, egress := range egresses {
 		obj, err := parseJSONObject(egress.OutboundJSON)
 		if err != nil {
-			return nil, err
+			logger.Warningf("skip corrupted egress outbound json: egress_id=%d tag=%s err=%v", egress.Id, egress.Tag, err)
+			continue
+		}
+		if err := validateOutboundShape(egress.Protocol, obj); err != nil {
+			logger.Warningf("skip invalid egress outbound shape: egress_id=%d tag=%s err=%v", egress.Id, egress.Tag, err)
+			continue
 		}
 		fragments = append(fragments, obj)
 	}
@@ -43,6 +51,13 @@ func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, err
 	}
 	egressMap := make(map[int]*n5model.Egress, len(egresses))
 	for _, item := range egresses {
+		obj, err := parseJSONObject(item.OutboundJSON)
+		if err != nil {
+			continue
+		}
+		if err := validateOutboundShape(item.Protocol, obj); err != nil {
+			continue
+		}
 		egressMap[item.Id] = item
 	}
 
@@ -65,6 +80,8 @@ func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, err
 	}
 
 	balancers := make([]interface{}, 0)
+	activePoolMap := make(map[int]*n5model.EgressPool, len(pools))
+	poolFallbackOutboundTag := make(map[int]string)
 	for _, pool := range pools {
 		selectors := make([]string, 0)
 		for _, member := range memberMap[pool.Id] {
@@ -78,8 +95,17 @@ func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, err
 			selectors = append(selectors, egress.Tag)
 		}
 		if len(selectors) == 0 {
+			if pool.FallbackType == targetTypeEgress && pool.FallbackTargetId > 0 {
+				if fbEg, ok := egressMap[pool.FallbackTargetId]; ok && fbEg != nil {
+					logger.Warningf("egress pool has no active healthy members, falling back to configured egress: pool_id=%d fallback_tag=%s", pool.Id, fbEg.Tag)
+					poolFallbackOutboundTag[pool.Id] = fbEg.Tag
+					continue
+				}
+			}
+			logger.Warningf("egress pool has no active healthy members, isolating references to blackhole: pool_id=%d tag=%s", pool.Id, pool.Tag)
 			continue
 		}
+		activePoolMap[pool.Id] = pool
 		balancer := map[string]interface{}{
 			"tag":      pool.Tag,
 			"selector": selectors,
@@ -92,9 +118,11 @@ func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, err
 		if pool.FallbackType != "" && pool.FallbackTargetId > 0 {
 			tag, _, err := resolveTargetTag(pool.FallbackType, pool.FallbackTargetId, egressMap, poolMap)
 			if err != nil {
-				return nil, err
+				logger.Warningf("egress pool fallback target invalid, isolating fallback to blackhole: pool_id=%d fallback_type=%s fallback_target_id=%d err=%v", pool.Id, pool.FallbackType, pool.FallbackTargetId, err)
+				balancer["fallbackTag"] = InvalidTargetBlockOutboundTag
+			} else {
+				balancer["fallbackTag"] = tag
 			}
-			balancer["fallbackTag"] = tag
 		}
 		balancers = append(balancers, balancer)
 	}
@@ -131,12 +159,13 @@ func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, err
 		inbound := &legacyModel.Inbound{}
 		if err := db.Model(&legacyModel.Inbound{}).Where("id = ?", binding.InboundId).First(inbound).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// Restored databases can contain historical bindings whose inbound no longer exists.
 				logger.Warningf("skip dangling traffic policy binding: binding_id=%d inbound_id=%d policy_id=%d", binding.Id, binding.InboundId, binding.PolicyId)
 				continue
 			}
 			return nil, err
 		}
-		if inbound.Tag == "" {
+		if !inbound.Enable || inbound.Tag == "" {
 			continue
 		}
 
@@ -154,11 +183,12 @@ func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, err
 				continue
 			}
 
-			tag, isBalancer, err := resolveTargetTag(rule.TargetType, rule.TargetId, egressMap, poolMap)
+			tag, isBalancer, err := resolveTargetTagWithFallback(rule.TargetType, rule.TargetId, egressMap, activePoolMap, poolFallbackOutboundTag)
 			if err != nil {
-				return nil, err
-			}
-			if isBalancer {
+				logger.Warningf("isolate invalid rule target to blackhole: inbound_id=%d inbound_tag=%s policy_id=%d rule_id=%d target_type=%s target_id=%d err=%v",
+					inbound.Id, inbound.Tag, policy.Id, rule.Id, rule.TargetType, rule.TargetId, err)
+				routingRule["outboundTag"] = InvalidTargetBlockOutboundTag
+			} else if isBalancer {
 				routingRule["balancerTag"] = tag
 			} else {
 				routingRule["outboundTag"] = tag
@@ -171,11 +201,12 @@ func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, err
 				"type":       "field",
 				"inboundTag": []string{inbound.Tag},
 			}
-			tag, isBalancer, err := resolveTargetTag(policy.DefaultTargetType, policy.DefaultTargetId, egressMap, poolMap)
+			tag, isBalancer, err := resolveTargetTagWithFallback(policy.DefaultTargetType, policy.DefaultTargetId, egressMap, activePoolMap, poolFallbackOutboundTag)
 			if err != nil {
-				return nil, err
-			}
-			if isBalancer {
+				logger.Warningf("isolate invalid default target to blackhole: inbound_id=%d inbound_tag=%s policy_id=%d target_type=%s target_id=%d err=%v",
+					inbound.Id, inbound.Tag, policy.Id, policy.DefaultTargetType, policy.DefaultTargetId, err)
+				defaultRule["outboundTag"] = InvalidTargetBlockOutboundTag
+			} else if isBalancer {
 				defaultRule["balancerTag"] = tag
 			} else {
 				defaultRule["outboundTag"] = tag
@@ -361,4 +392,13 @@ func simpleRoutingItemPriority(item *simpleRoutingExecutionItem, ruleID int, rul
 	default:
 		return 100
 	}
+}
+
+func resolveTargetTagWithFallback(targetType string, targetId int, egressMap map[int]*n5model.Egress, activePoolMap map[int]*n5model.EgressPool, poolFallbackOutboundTag map[int]string) (string, bool, error) {
+	if normalizeProtocol(targetType) == targetTypePool {
+		if fbTag, ok := poolFallbackOutboundTag[targetId]; ok && fbTag != "" {
+			return fbTag, false, nil
+		}
+	}
+	return resolveTargetTag(targetType, targetId, egressMap, activePoolMap)
 }

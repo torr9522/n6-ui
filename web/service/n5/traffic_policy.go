@@ -31,6 +31,15 @@ func (s *TrafficPolicyService) getDB() *gorm.DB {
 	return database.GetDB()
 }
 
+func (s *TrafficPolicyService) runWriteTx(fn func(tx *gorm.DB) error) error {
+	if s != nil && s.db != nil {
+		return fn(s.db)
+	}
+	return database.WithWriteLock(func() error {
+		return database.GetDB().Transaction(fn)
+	})
+}
+
 func (s *TrafficPolicyService) Create(policy *n5model.TrafficPolicy) (*n5model.TrafficPolicy, error) {
 	if policy == nil {
 		return nil, common.NewError("traffic policy is nil")
@@ -51,13 +60,15 @@ func (s *TrafficPolicyService) Create(policy *n5model.TrafficPolicy) (*n5model.T
 	if record.Name == "" {
 		return nil, common.NewError("policy name is required")
 	}
-	if record.DefaultTargetType != "" || record.DefaultTargetId > 0 {
-		if err := validateTarget(record.DefaultTargetType, record.DefaultTargetId); err != nil {
-			return nil, err
+	err := s.runWriteTx(func(tx *gorm.DB) error {
+		if record.DefaultTargetType != "" || record.DefaultTargetId > 0 {
+			if err := validateTargetTx(tx, record.DefaultTargetType, record.DefaultTargetId); err != nil {
+				return err
+			}
 		}
-	}
-
-	if err := s.getDB().Create(record).Error; err != nil {
+		return tx.Create(record).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	return record, nil
@@ -96,34 +107,41 @@ func (s *TrafficPolicyService) UpdatePolicy(policy *n5model.TrafficPolicy) (*n5m
 		return nil, common.NewError("invalid traffic policy")
 	}
 
-	record, err := s.GetPolicy(policy.Id)
-	if err != nil {
-		return nil, err
-	}
-
 	name := normalizeName(policy.Name)
 	if name == "" {
 		return nil, common.NewError("policy name is required")
 	}
 	targetType := normalizeTargetType(policy.DefaultTargetType)
-	if targetType != "" || policy.DefaultTargetId > 0 {
-		if err := validateTarget(targetType, policy.DefaultTargetId); err != nil {
-			return nil, err
-		}
-	}
 
-	record.Name = name
-	nextRemark := strings.TrimSpace(policy.Remark)
-	currentManaged := isSimpleManagedTrafficPolicyRemark(record.Remark)
-	nextManaged := isSimpleManagedTrafficPolicyRemark(nextRemark)
-	if currentManaged != nextManaged {
-		return nil, common.NewError("该策略由 Simple 出口规则管理，请在出口规则页面修改")
-	}
-	record.Remark = nextRemark
-	record.DefaultTargetType = targetType
-	record.DefaultTargetId = policy.DefaultTargetId
-	record.Enabled = policy.Enabled
-	if err := s.getDB().Save(record).Error; err != nil {
+	var record *n5model.TrafficPolicy
+	err := s.runWriteTx(func(tx *gorm.DB) error {
+		cur := &n5model.TrafficPolicy{}
+		if err := tx.Model(&n5model.TrafficPolicy{}).Where("id = ?", policy.Id).First(cur).Error; err != nil {
+			return err
+		}
+		if targetType != "" || policy.DefaultTargetId > 0 {
+			if err := validateTargetTx(tx, targetType, policy.DefaultTargetId); err != nil {
+				return err
+			}
+		}
+		nextRemark := strings.TrimSpace(policy.Remark)
+		currentManaged := isSimpleManagedTrafficPolicyRemark(cur.Remark)
+		nextManaged := isSimpleManagedTrafficPolicyRemark(nextRemark)
+		if currentManaged != nextManaged {
+			return common.NewError("该策略由 Simple 出口规则管理，请在出口规则页面修改")
+		}
+		cur.Name = name
+		cur.Remark = nextRemark
+		cur.DefaultTargetType = targetType
+		cur.DefaultTargetId = policy.DefaultTargetId
+		cur.Enabled = policy.Enabled
+		if err := tx.Save(cur).Error; err != nil {
+			return err
+		}
+		record = cur
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return record, nil
@@ -148,7 +166,7 @@ func (s *TrafficPolicyService) DeletePolicy(id int) error {
 		return common.NewError("invalid policy id")
 	}
 
-	return s.getDB().Transaction(func(tx *gorm.DB) error {
+	return s.runWriteTx(func(tx *gorm.DB) error {
 		record := &n5model.TrafficPolicy{}
 		if err := tx.Model(&n5model.TrafficPolicy{}).Where("id = ?", id).First(record).Error; err != nil {
 			return err
@@ -209,22 +227,10 @@ func (s *TrafficPolicyService) AddRule(rule *n5model.TrafficPolicyRule) (*n5mode
 		return nil, common.NewError("invalid traffic policy rule")
 	}
 
-	db := s.getDB()
-	var policyCount int64
-	if err := db.Model(&n5model.TrafficPolicy{}).Where("id = ?", rule.PolicyId).Count(&policyCount).Error; err != nil {
-		return nil, err
-	}
-	if policyCount == 0 {
-		return nil, common.NewError("traffic policy not found")
-	}
-
 	ruleType := normalizeRuleType(rule.RuleType)
 	matchMode := normalizeMatchMode(rule.MatchMode)
 	matchValue := strings.TrimSpace(rule.MatchValue)
 	targetType := normalizeTargetType(rule.TargetType)
-	if err := validateTarget(targetType, rule.TargetId); err != nil {
-		return nil, err
-	}
 
 	switch ruleType {
 	case ruleTypeDomain:
@@ -249,18 +255,26 @@ func (s *TrafficPolicyService) AddRule(rule *n5model.TrafficPolicyRule) (*n5mode
 		SortOrder:  rule.SortOrder,
 		Enabled:    rule.Enabled,
 	}
-	if !rule.Enabled {
-		record.Enabled = false
-	} else {
-		record.Enabled = true
-	}
-	if record.SortOrder <= 0 {
-		var maxSort int
-		db.Model(&n5model.TrafficPolicyRule{}).Where("policy_id = ?", rule.PolicyId).Select("coalesce(max(sort_order), 0)").Scan(&maxSort)
-		record.SortOrder = maxSort + 1
-	}
 
-	if err := db.Create(record).Error; err != nil {
+	err := s.runWriteTx(func(tx *gorm.DB) error {
+		var policyCount int64
+		if err := tx.Model(&n5model.TrafficPolicy{}).Where("id = ?", rule.PolicyId).Count(&policyCount).Error; err != nil {
+			return err
+		}
+		if policyCount == 0 {
+			return common.NewError("traffic policy not found")
+		}
+		if err := validateTargetTx(tx, targetType, rule.TargetId); err != nil {
+			return err
+		}
+		if record.SortOrder <= 0 {
+			var maxSort int
+			tx.Model(&n5model.TrafficPolicyRule{}).Where("policy_id = ?", rule.PolicyId).Select("coalesce(max(sort_order), 0)").Scan(&maxSort)
+			record.SortOrder = maxSort + 1
+		}
+		return tx.Create(record).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	return record, nil
@@ -373,7 +387,7 @@ func (s *TrafficPolicyService) UpdateRule(rule *n5model.TrafficPolicyRule) (*n5m
 	matchMode := normalizeMatchMode(rule.MatchMode)
 	matchValue := strings.TrimSpace(rule.MatchValue)
 	targetType := normalizeTargetType(rule.TargetType)
-	if err := validateTarget(targetType, rule.TargetId); err != nil {
+	if err := validateTargetTx(s.getDB(), targetType, rule.TargetId); err != nil {
 		return nil, err
 	}
 	switch ruleType {
@@ -508,20 +522,18 @@ func (s *TrafficPolicyService) RebindInboundPolicy(inboundId int, policyId int) 
 	if inboundId <= 0 || policyId <= 0 {
 		return nil, common.NewError("invalid policy binding")
 	}
-	if _, err := getInboundByID(inboundId); err != nil {
-		return nil, err
-	}
-	db := s.getDB()
-	var policyCount int64
-	if err := db.Model(&n5model.TrafficPolicy{}).Where("id = ?", policyId).Count(&policyCount).Error; err != nil {
-		return nil, err
-	}
-	if policyCount == 0 {
-		return nil, common.NewError("traffic policy not found")
-	}
-
 	record := &n5model.TrafficPolicyBinding{}
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := s.runWriteTx(func(tx *gorm.DB) error {
+		if _, err := getInboundByIDTx(tx, inboundId); err != nil {
+			return err
+		}
+		var policyCount int64
+		if err := tx.Model(&n5model.TrafficPolicy{}).Where("id = ?", policyId).Count(&policyCount).Error; err != nil {
+			return err
+		}
+		if policyCount == 0 {
+			return common.NewError("traffic policy not found")
+		}
 		if err := tx.Where("inbound_id = ?", inboundId).Delete(&n5model.TrafficPolicyBinding{}).Error; err != nil {
 			return err
 		}

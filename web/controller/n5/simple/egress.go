@@ -150,9 +150,6 @@ func (a *EgressController) add(c *gin.Context) {
 		jsonMsg(c, "add simple egress", err)
 		return
 	}
-	if !record.Enabled {
-		record.Enabled = true
-	}
 	created, err := a.service.CreateSimpleEgress(record)
 	if err != nil {
 		jsonMsg(c, "add simple egress", err)
@@ -172,9 +169,6 @@ func (a *EgressController) update(c *gin.Context) {
 	if err := c.ShouldBind(record); err != nil {
 		jsonMsg(c, "update simple egress", err)
 		return
-	}
-	if !record.Enabled {
-		record.Enabled = true
 	}
 	updated, err := a.service.UpdateSimpleEgress(id, record)
 	if err != nil {

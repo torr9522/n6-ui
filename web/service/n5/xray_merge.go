@@ -68,12 +68,16 @@ func (s *XrayMergeService) MergeWithMeta(base *xray.Config) (*XrayMergeResult, e
 	if err != nil {
 		return nil, err
 	}
-	if err := mergeOutboundConfigs(merged, n5Outbounds); err != nil {
-		return nil, err
-	}
 
 	n5Routing, err := s.xrayExt.GenerateRoutingFragments()
 	if err != nil {
+		return nil, err
+	}
+	n5Routing = filterRoutingByActiveInbounds(merged, n5Routing)
+	if routingUsesOutboundTag(n5Routing, InvalidTargetBlockOutboundTag) {
+		n5Outbounds = ensureBlackholeOutbound(n5Outbounds, InvalidTargetBlockOutboundTag)
+	}
+	if err := mergeOutboundConfigs(merged, n5Outbounds); err != nil {
 		return nil, err
 	}
 	if err := mergeRoutingConfig(merged, n5Routing); err != nil {
@@ -427,4 +431,93 @@ func cloneRuleMapWithInboundTags(src map[string]interface{}, tags []string) map[
 	}
 	cloned["inboundTag"] = ifaceTags
 	return cloned
+}
+
+func filterRoutingByActiveInbounds(cfg *xray.Config, extension map[string]interface{}) map[string]interface{} {
+	if cfg == nil || len(cfg.InboundConfigs) == 0 || extension == nil {
+		return extension
+	}
+	activeTags := make(map[string]struct{}, len(cfg.InboundConfigs))
+	for _, ib := range cfg.InboundConfigs {
+		if tag := strings.TrimSpace(ib.Tag); tag != "" {
+			activeTags[tag] = struct{}{}
+		}
+	}
+	if len(activeTags) == 0 {
+		return extension
+	}
+	rules, err := normalizeInterfaceSlice(extension["rules"])
+	if err != nil || len(rules) == 0 {
+		return extension
+	}
+	filtered := make([]interface{}, 0, len(rules))
+	for _, item := range rules {
+		ruleMap, ok := item.(map[string]interface{})
+		if !ok {
+			filtered = append(filtered, item)
+			continue
+		}
+		rawTags, hasTags := ruleMap["inboundTag"]
+		if !hasTags {
+			filtered = append(filtered, item)
+			continue
+		}
+		tagSlice, err := normalizeInterfaceSlice(rawTags)
+		if err != nil || len(tagSlice) == 0 {
+			continue
+		}
+		kept := make([]string, 0, len(tagSlice))
+		for _, t := range tagSlice {
+			if ts, ok := t.(string); ok {
+				if _, exists := activeTags[ts]; exists {
+					kept = append(kept, ts)
+				}
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		ruleMap["inboundTag"] = kept
+		filtered = append(filtered, ruleMap)
+	}
+	extension["rules"] = filtered
+	return extension
+}
+
+func routingUsesOutboundTag(extension map[string]interface{}, tag string) bool {
+	if extension == nil || tag == "" {
+		return false
+	}
+	if rules, err := normalizeInterfaceSlice(extension["rules"]); err == nil {
+		for _, item := range rules {
+			if rm, ok := item.(map[string]interface{}); ok {
+				if ot, _ := rm["outboundTag"].(string); ot == tag {
+					return true
+				}
+			}
+		}
+	}
+	if balancers, err := normalizeInterfaceSlice(extension["balancers"]); err == nil {
+		for _, item := range balancers {
+			if bm, ok := item.(map[string]interface{}); ok {
+				if ft, _ := bm["fallbackTag"].(string); ft == tag {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func ensureBlackholeOutbound(outbounds []map[string]interface{}, tag string) []map[string]interface{} {
+	for _, ob := range outbounds {
+		if t, _ := ob["tag"].(string); t == tag {
+			return outbounds
+		}
+	}
+	return append(outbounds, map[string]interface{}{
+		"tag":      tag,
+		"protocol": "blackhole",
+		"settings": map[string]interface{}{},
+	})
 }
