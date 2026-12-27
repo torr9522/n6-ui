@@ -2,6 +2,7 @@ package simple
 
 import (
 	"github.com/torr9522/n6-ui/util/common"
+	coreservice "github.com/torr9522/n6-ui/web/service"
 	simpleservice "github.com/torr9522/n6-ui/web/service/n5/simple"
 
 	"github.com/gin-gonic/gin"
@@ -18,10 +19,16 @@ type trafficRuleGroupAPI interface {
 	DeleteDomainRule(groupId int, ruleId int) error
 	EnableGroup(id int) (*simpleservice.TrafficRuleGroup, error)
 	DisableGroup(id int) (*simpleservice.TrafficRuleGroup, error)
+	ListGroupAssociations(groupId int) ([]*simpleservice.TrafficRuleGroupAssociation, error)
+	PreviewSaveGroup(groupId int, req *simpleservice.SaveTrafficRuleGroupRequest) (*simpleservice.TrafficRuleGroupSavePreview, error)
+	SaveGroupBatch(groupId int, req *simpleservice.SaveTrafficRuleGroupRequest) (*simpleservice.TrafficRuleGroupSaveResult, error)
+	GetTemplateUpdates(groupId int) (*simpleservice.TemplateUpdatesPreview, error)
+	ApplyTemplateUpdates(groupId int, selectedDomains []string) (*simpleservice.TrafficRuleGroupSaveResult, error)
 }
 
 type TrafficRuleGroupController struct {
-	service trafficRuleGroupAPI
+	service     trafficRuleGroupAPI
+	xrayService coreservice.XrayService
 }
 
 func NewTrafficRuleGroupController(g *gin.RouterGroup) *TrafficRuleGroupController {
@@ -42,6 +49,11 @@ func (a *TrafficRuleGroupController) initRouter(g *gin.RouterGroup) {
 	apiGroup.Use(checkLogin)
 	apiGroup.GET("/traffic-rule-groups", a.list)
 	apiGroup.GET("/traffic-rule-group/:id", a.get)
+	apiGroup.GET("/traffic-rule-group/:id/associations", a.associations)
+	apiGroup.POST("/traffic-rule-group/:id/preview-save", a.previewSave)
+	apiGroup.POST("/traffic-rule-group/:id/save", a.saveBatch)
+	apiGroup.GET("/traffic-rule-group/:id/template-updates", a.templateUpdates)
+	apiGroup.POST("/traffic-rule-group/:id/apply-template-updates", a.applyTemplateUpdates)
 	apiGroup.POST("/traffic-rule-group/add", a.add)
 	apiGroup.POST("/traffic-rule-group/update/:id", a.update)
 	apiGroup.POST("/traffic-rule-group/delete/:id", a.del)
@@ -81,6 +93,97 @@ func (a *TrafficRuleGroupController) get(c *gin.Context) {
 		return
 	}
 	jsonObj(c, item, nil)
+}
+
+func (a *TrafficRuleGroupController) associations(c *gin.Context) {
+	id := parseID(c.Param("id"))
+	if id <= 0 {
+		jsonMsg(c, "list traffic rule group associations", common.NewError("invalid traffic rule group id"))
+		return
+	}
+	items, err := a.service.ListGroupAssociations(id)
+	if err != nil {
+		jsonMsg(c, "list traffic rule group associations", err)
+		return
+	}
+	jsonObj(c, items, nil)
+}
+
+func (a *TrafficRuleGroupController) previewSave(c *gin.Context) {
+	id := parseID(c.Param("id"))
+	if id <= 0 {
+		jsonMsg(c, "preview traffic rule group save", common.NewError("invalid traffic rule group id"))
+		return
+	}
+	record := &simpleservice.SaveTrafficRuleGroupRequest{}
+	if err := c.ShouldBind(record); err != nil {
+		jsonMsg(c, "preview traffic rule group save", err)
+		return
+	}
+	preview, err := a.service.PreviewSaveGroup(id, record)
+	if err != nil {
+		jsonMsg(c, "preview traffic rule group save", err)
+		return
+	}
+	jsonObj(c, preview, nil)
+}
+
+func (a *TrafficRuleGroupController) saveBatch(c *gin.Context) {
+	id := parseID(c.Param("id"))
+	if id <= 0 {
+		jsonMsg(c, "save traffic rule group", common.NewError("invalid traffic rule group id"))
+		return
+	}
+	record := &simpleservice.SaveTrafficRuleGroupRequest{}
+	if err := c.ShouldBind(record); err != nil {
+		jsonMsg(c, "save traffic rule group", err)
+		return
+	}
+	res, err := a.service.SaveGroupBatch(id, record)
+	if err != nil {
+		jsonMsg(c, "save traffic rule group", err)
+		return
+	}
+	if res != nil && res.NeedRestart {
+		a.xrayService.SetToNeedRestart()
+	}
+	jsonObj(c, res, nil)
+}
+
+func (a *TrafficRuleGroupController) templateUpdates(c *gin.Context) {
+	id := parseID(c.Param("id"))
+	if id <= 0 {
+		jsonMsg(c, "check template updates", common.NewError("invalid traffic rule group id"))
+		return
+	}
+	preview, err := a.service.GetTemplateUpdates(id)
+	if err != nil {
+		jsonMsg(c, "check template updates", err)
+		return
+	}
+	jsonObj(c, preview, nil)
+}
+
+func (a *TrafficRuleGroupController) applyTemplateUpdates(c *gin.Context) {
+	id := parseID(c.Param("id"))
+	if id <= 0 {
+		jsonMsg(c, "apply template updates", common.NewError("invalid traffic rule group id"))
+		return
+	}
+	record := &simpleservice.ApplyTemplateUpdatesRequest{}
+	if err := c.ShouldBind(record); err != nil {
+		jsonMsg(c, "apply template updates", err)
+		return
+	}
+	res, err := a.service.ApplyTemplateUpdates(id, record.Domains)
+	if err != nil {
+		jsonMsg(c, "apply template updates", err)
+		return
+	}
+	if res != nil && res.NeedRestart {
+		a.xrayService.SetToNeedRestart()
+	}
+	jsonObj(c, res, nil)
 }
 
 func (a *TrafficRuleGroupController) add(c *gin.Context) {
@@ -164,6 +267,7 @@ func (a *TrafficRuleGroupController) addRule(c *gin.Context) {
 		jsonMsg(c, "add traffic rule", err)
 		return
 	}
+	a.xrayService.SetToNeedRestart()
 	jsonObj(c, item, nil)
 }
 
@@ -183,6 +287,7 @@ func (a *TrafficRuleGroupController) updateRule(c *gin.Context) {
 		jsonMsg(c, "update traffic rule", err)
 		return
 	}
+	a.xrayService.SetToNeedRestart()
 	jsonObj(c, item, nil)
 }
 
@@ -199,5 +304,9 @@ func (a *TrafficRuleGroupController) delRule(c *gin.Context) {
 		jsonMsg(c, "delete traffic rule", common.NewError("invalid traffic rule id"))
 		return
 	}
-	jsonMsg(c, "delete traffic rule", a.service.DeleteDomainRule(payload.GroupId, ruleID))
+	err := a.service.DeleteDomainRule(payload.GroupId, ruleID)
+	if err == nil {
+		a.xrayService.SetToNeedRestart()
+	}
+	jsonMsg(c, "delete traffic rule", err)
 }

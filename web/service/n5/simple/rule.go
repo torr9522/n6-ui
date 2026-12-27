@@ -92,6 +92,11 @@ type SimpleRule struct {
 	PolicyName      string `json:"policyName"`
 	PolicyRemark    string `json:"policyRemark"`
 	DefaultTargetId int    `json:"defaultTargetId"`
+	SyncState       string `json:"syncState,omitempty"`
+	SyncHint        string `json:"syncHint,omitempty"`
+	EgressInvalid   bool   `json:"egressInvalid,omitempty"`
+	EgressStatus    string `json:"egressStatus,omitempty"`
+	InboundDisabled bool   `json:"inboundDisabled,omitempty"`
 }
 
 type SimpleRuleListResult struct {
@@ -161,6 +166,7 @@ type simpleExecutionItem struct {
 	GroupType    string `json:"groupType,omitempty"`
 	CustomDomain string `json:"customDomain,omitempty"`
 	RuleIDs      []int  `json:"ruleIds,omitempty"`
+	SyncMode     string `json:"syncMode,omitempty"`
 }
 
 type simpleExecutionRemarkStats struct {
@@ -256,15 +262,23 @@ func (s *RuleService) withSimpleRuleTransaction(fn func(*RuleService) (*SimpleRu
 	}
 
 	var result *SimpleRule
-	err := database.GetDB().Transaction(func(tx *gorm.DB) error {
-		txService := *s
-		txService.policyService = policyService.WithDB(tx)
-		item, err := fn(&txService)
-		if err != nil {
-			return err
-		}
-		result = item
-		return nil
+	err := database.WithWriteLock(func() error {
+		return database.GetDB().Transaction(func(tx *gorm.DB) error {
+			txService := *s
+			txService.policyService = policyService.WithDB(tx)
+			if es, ok := s.getEgressService().(*n5service.EgressService); ok {
+				txService.egressService = es.WithDB(tx)
+			}
+			if gs, ok := s.getGroupService().(*TrafficRuleGroupService); ok {
+				txService.groupService = gs.WithDB(tx)
+			}
+			item, err := fn(&txService)
+			if err != nil {
+				return err
+			}
+			result = item
+			return nil
+		})
 	})
 	return result, err
 }
@@ -378,13 +392,12 @@ func (s *RuleService) ListSimpleRules() (*SimpleRuleListResult, error) {
 				if !ok {
 					continue
 				}
+				s.annotateSimpleRuleSyncState(row, item, ruleMap)
 				items = append(items, row)
 			}
 			if strings.EqualFold(policy.DefaultTargetType, "egress") && policy.DefaultTargetId > 0 {
 				egress := egressByID[policy.DefaultTargetId]
-				if egress != nil {
-					items = append(items, buildDefaultSimpleRule(policy, binding, inbound, enabled, egress))
-				}
+				items = append(items, buildDefaultSimpleRule(policy, binding, inbound, enabled, egress))
 			}
 			continue
 		}
@@ -429,7 +442,17 @@ func (s *RuleService) ListSimpleRules() (*SimpleRuleListResult, error) {
 	}, nil
 }
 
+func (s *RuleService) ensureBuiltinGroupsBeforeWrite() error {
+	if gs, ok := s.getGroupService().(*TrafficRuleGroupService); ok {
+		return gs.EnsureBuiltinGroups()
+	}
+	return nil
+}
+
 func (s *RuleService) CreateSimpleRule(req *CreateSimpleRuleRequest) (*SimpleRule, error) {
+	if err := s.ensureBuiltinGroupsBeforeWrite(); err != nil {
+		return nil, err
+	}
 	return s.withSimpleRuleTransaction(func(txService *RuleService) (*SimpleRule, error) {
 		return txService.createSimpleRule(req)
 	})
@@ -453,6 +476,9 @@ func (s *RuleService) createSimpleRule(req *CreateSimpleRuleRequest) (*SimpleRul
 	egress, err := s.getEgressService().Get(req.EgressId)
 	if err != nil {
 		return nil, err
+	}
+	if !egress.Enabled {
+		return nil, common.NewError("目标出口已停用，请先启用后再绑定")
 	}
 
 	ctx, err := s.ensureSimpleExecutionPolicy(inbound)
@@ -511,6 +537,7 @@ func (s *RuleService) createSimpleRule(req *CreateSimpleRuleRequest) (*SimpleRul
 		item.GroupId = group.Id
 		item.GroupName = group.Name
 		item.GroupType = group.GroupType
+		item.SyncMode = syncModeLive
 		item.RuleIDs, err = s.appendGroupSnapshotRules(ctx.Policy.Id, egress.Id, group)
 		if err != nil {
 			return nil, err
@@ -569,6 +596,7 @@ func (s *RuleService) createSimpleRule(req *CreateSimpleRuleRequest) (*SimpleRul
 		item.GroupId = group.Id
 		item.GroupName = group.Name
 		item.GroupType = group.GroupType
+		item.SyncMode = syncModeLive
 		item.RuleIDs, err = s.appendGroupSnapshotRules(ctx.Policy.Id, egress.Id, group)
 		if err != nil {
 			return nil, err
@@ -621,6 +649,8 @@ func (s *RuleService) CheckSimpleRuleConflicts(req *CreateSimpleRuleRequest, edi
 	}
 
 	excludeKey := ""
+	var editingCtx *simplePolicyContext
+	var editingItem *simpleExecutionItem
 	if strings.TrimSpace(editingRuleID) != "" {
 		editCtx, item, legacy, err := s.loadSimpleRuleSelection(editingRuleID)
 		if err != nil {
@@ -633,9 +663,36 @@ func (s *RuleService) CheckSimpleRuleConflicts(req *CreateSimpleRuleRequest, edi
 			return nil, common.NewError("editing rule inbound is not supported")
 		}
 		excludeKey = simpleExecutionItemKey(item)
+		editingCtx = editCtx
+		editingItem = item
 	}
 
-	candidates, err := s.conflictCandidatesForRequest(req, trafficType)
+	var candidates []*simpleRuleConflictCandidate
+	if editingItem != nil && editingItem.TrafficType == simpleTrafficGroup {
+		if _, gErr := s.getGroupService().GetGroup(req.GroupId); gErr != nil {
+			// Original custom group was deleted: use materialized snapshot rules for conflict check!
+			if itemRules, rErr := getExecutionItemRules(editingItem, editingCtx.RuleMap); rErr == nil {
+				label := simpleConflictItemLabel(editingItem)
+				for _, rule := range itemRules {
+					if rule == nil || !rule.Enabled || rule.RuleType != "domain" {
+						continue
+					}
+					candidates = append(candidates, &simpleRuleConflictCandidate{
+						ItemKey:    excludeKey,
+						ItemLabel:  label,
+						RuleType:   rule.RuleType,
+						MatchMode:  rule.MatchMode,
+						MatchValue: rule.MatchValue,
+						Priority:   simpleBusinessPriority(editingItem, rule),
+					})
+				}
+			}
+		} else {
+			candidates, err = s.conflictCandidatesForRequest(req, trafficType)
+		}
+	} else {
+		candidates, err = s.conflictCandidatesForRequest(req, trafficType)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -686,6 +743,9 @@ func (s *RuleService) updateSimpleRule(ruleID string, req *CreateSimpleRuleReque
 	if err != nil {
 		return nil, err
 	}
+	if !egress.Enabled {
+		return nil, common.NewError("目标出口已停用，请先启用后再绑定")
+	}
 
 	ctx, item, legacy, err := s.loadSimpleRuleSelection(ruleID)
 	if err != nil {
@@ -703,9 +763,22 @@ func (s *RuleService) updateSimpleRule(ruleID string, req *CreateSimpleRuleReque
 	if err != nil {
 		return nil, err
 	}
-	requestItem, err := s.buildExecutionItemFromRequest(req, normalizeSimpleTrafficType(req.TrafficType), currentGroup)
-	if err != nil {
-		return nil, err
+	// BUG-02 fix: when editing an existing group rule whose original custom group was deleted,
+	// preserve its historical snapshot metadata instead of failing or guessing another group.
+	var requestItem *simpleExecutionItem
+	if item.TrafficType == simpleTrafficGroup && currentGroup == nil {
+		requestItem = &simpleExecutionItem{
+			TrafficType: simpleTrafficGroup,
+			GroupId:     item.GroupId,
+			GroupName:   item.GroupName,
+			GroupType:   item.GroupType,
+			SyncMode:    syncModeSnapshot,
+		}
+	} else {
+		requestItem, err = s.buildExecutionItemFromRequest(req, normalizeSimpleTrafficType(req.TrafficType), currentGroup)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if item.TrafficType == simpleTrafficCustomDomain {
 		return s.updateCustomDomainSimpleRule(ctx, item, requestItem, egress)
@@ -951,8 +1024,12 @@ func (s *RuleService) resolveExecutionGroup(item *simpleExecutionItem) (*Traffic
 		if err == nil && group != nil && group.Id > 0 {
 			return group, nil
 		}
+		// Never fall back to another custom group or trigger builtin search for a deleted custom group!
+		if !isBuiltinSimpleGroupType(item.GroupType) {
+			return nil, nil
+		}
 	}
-	if groupType := normalizeSimpleGroupType(item.GroupType); groupType != "" {
+	if groupType := normalizeSimpleGroupType(item.GroupType); isBuiltinSimpleGroupType(groupType) {
 		return s.findBuiltinGroupByType(groupType)
 	}
 	return nil, nil
@@ -1329,8 +1406,21 @@ func buildSimpleRuleFromExecutionItem(policy *n5model.TrafficPolicy, binding *n5
 		return nil, false
 	}
 	egress := egressByID[egressID]
+	egressName := ""
+	egressTag := ""
+	egressInvalid := false
+	egressStatus := "enabled"
 	if egress == nil {
-		return nil, false
+		egressName = "出口已失效 (#" + strconv.Itoa(egressID) + ")"
+		egressInvalid = true
+		egressStatus = "missing"
+	} else {
+		egressName = egress.Name
+		egressTag = egress.Tag
+		if !egress.Enabled {
+			egressInvalid = true
+			egressStatus = "disabled"
+		}
 	}
 	status := "disabled"
 	if enabled {
@@ -1361,9 +1451,12 @@ func buildSimpleRuleFromExecutionItem(policy *n5model.TrafficPolicy, binding *n5
 		GroupName:       groupName,
 		GroupType:       groupType,
 		CustomDomain:    customDomain,
-		EgressId:        egress.Id,
-		EgressName:      egress.Name,
-		EgressTag:       egress.Tag,
+		EgressId:        egressID,
+		EgressName:      egressName,
+		EgressTag:       egressTag,
+		EgressInvalid:   egressInvalid,
+		EgressStatus:    egressStatus,
+		InboundDisabled: !inbound.Enable,
 		Status:          status,
 		Enabled:         enabled,
 		RuleCount:       len(item.RuleIDs),
@@ -1380,6 +1473,24 @@ func buildDefaultSimpleRule(policy *n5model.TrafficPolicy, binding *n5model.Traf
 	if enabled {
 		status = "enabled"
 	}
+	egressID := policy.DefaultTargetId
+	egressName := ""
+	egressTag := ""
+	egressInvalid := false
+	egressStatus := "enabled"
+	if egress == nil {
+		egressName = "出口已失效 (#" + strconv.Itoa(egressID) + ")"
+		egressInvalid = true
+		egressStatus = "missing"
+	} else {
+		egressID = egress.Id
+		egressName = egress.Name
+		egressTag = egress.Tag
+		if !egress.Enabled {
+			egressInvalid = true
+			egressStatus = "disabled"
+		}
+	}
 	return &SimpleRule{
 		Id:              policy.Id,
 		RuleId:          buildSimpleRuleID(policy.Id, simpleTrafficAll),
@@ -1389,9 +1500,12 @@ func buildDefaultSimpleRule(policy *n5model.TrafficPolicy, binding *n5model.Traf
 		InboundTag:      inbound.Tag,
 		TrafficType:     simpleTrafficAll,
 		TrafficLabel:    simpleTrafficLabel(simpleTrafficAll),
-		EgressId:        egress.Id,
-		EgressName:      egress.Name,
-		EgressTag:       egress.Tag,
+		EgressId:        egressID,
+		EgressName:      egressName,
+		EgressTag:       egressTag,
+		EgressInvalid:   egressInvalid,
+		EgressStatus:    egressStatus,
+		InboundDisabled: !inbound.Enable,
 		Status:          status,
 		Enabled:         enabled,
 		RuleCount:       0,
@@ -1400,6 +1514,41 @@ func buildDefaultSimpleRule(policy *n5model.TrafficPolicy, binding *n5model.Traf
 		PolicyName:      policy.Name,
 		PolicyRemark:    policy.Remark,
 		DefaultTargetId: policy.DefaultTargetId,
+	}
+}
+
+func (s *RuleService) annotateSimpleRuleSyncState(row *SimpleRule, item *simpleExecutionItem, ruleMap map[int]*n5model.TrafficPolicyRule) {
+	if row == nil || item == nil || item.TrafficType != simpleTrafficGroup {
+		return
+	}
+	var groupPolicy *n5model.TrafficPolicy
+	var groupRules []*n5model.TrafficPolicyRule
+	if item.GroupId > 0 {
+		if p, err := s.getPolicyService().GetPolicy(item.GroupId); err == nil && p != nil {
+			if _, ok := parseSimpleRuleGroupRemark(p.Remark); ok {
+				groupPolicy = p
+				groupRules, _ = s.getPolicyService().ListRules(p.Id)
+			}
+		}
+	} else if isBuiltinSimpleGroupType(item.GroupType) {
+		if g, err := s.findBuiltinGroupByType(item.GroupType); err == nil && g != nil && g.Id > 0 {
+			groupPolicy, _ = s.getPolicyService().GetPolicy(g.Id)
+			groupRules, _ = s.getPolicyService().ListRules(g.Id)
+		}
+	}
+	itemRules, _ := getExecutionItemRules(item, ruleMap)
+	state, _, _ := classifyExecutionItemAgainstGroup(item, itemRules, groupPolicy, groupRules)
+	row.SyncState = state
+	switch state {
+	case assocStateGroupDeleted:
+		row.SyncHint = "原规则组已删除，当前使用历史规则"
+	case assocStateSnapshotDiverged:
+		row.SyncHint = "历史规则与当前规则组不同，尚未同步"
+	case assocStateLive:
+		if groupPolicy != nil && strings.TrimSpace(groupPolicy.Name) != "" {
+			row.GroupName = groupPolicy.Name
+			row.TrafficLabel = groupPolicy.Name
+		}
 	}
 }
 

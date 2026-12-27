@@ -15,6 +15,7 @@ type ruleAPI interface {
 	CreateSimpleRule(req *simpleservice.CreateSimpleRuleRequest) (*simpleservice.SimpleRule, error)
 	UpdateSimpleRule(ruleId string, req *simpleservice.CreateSimpleRuleRequest) (*simpleservice.SimpleRule, error)
 	DeleteSimpleRule(ruleId string) error
+	SyncSimpleRuleToGroup(ruleID string, targetGroupID int) (*simpleservice.SimpleRule, error)
 	CheckSimpleRuleConflicts(req *simpleservice.CreateSimpleRuleRequest, editingRuleId string) (*simpleservice.SimpleRuleConflictPreview, error)
 }
 
@@ -56,6 +57,7 @@ func (a *RuleController) initRouter(g *gin.RouterGroup) {
 	apiGroup.POST("/update", a.update)
 	apiGroup.POST("/conflicts", a.conflicts)
 	apiGroup.POST("/delete", a.del)
+	apiGroup.POST("/sync-group", a.syncGroup)
 	apiGroup.GET("/n5-status", a.n5Status)
 	apiGroup.POST("/n5-status", a.updateN5Status)
 }
@@ -200,4 +202,19 @@ func (a *RuleController) getSettingService() ruleSettingAPI {
 		return a.settingService
 	}
 	return &coreservice.SettingService{}
+}
+
+func (a *RuleController) syncGroup(c *gin.Context) {
+	payload := &simpleservice.SimpleRuleSyncRequest{}
+	if err := c.ShouldBind(payload); err != nil {
+		jsonMsg(c, "sync simple rule", err)
+		return
+	}
+	item, err := a.service.SyncSimpleRuleToGroup(payload.RuleId, payload.TargetGroupId)
+	if err != nil {
+		jsonMsg(c, "sync simple rule", err)
+		return
+	}
+	a.xrayService.SetToNeedRestart()
+	jsonObj(c, item, nil)
 }
