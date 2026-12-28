@@ -182,8 +182,9 @@ func (s *AccessIPService) ClearAccessIPRecords() error {
 	accessIPMu.Lock()
 	defer accessIPMu.Unlock()
 
-	db := database.GetDB()
-	if err := db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.AccessIPRecord{}).Error; err != nil {
+	if err := database.WithWriteLock(func() error {
+		return database.GetDB().Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.AccessIPRecord{}).Error
+	}); err != nil {
 		return err
 	}
 
@@ -241,30 +242,32 @@ func (s *AccessIPService) ApplyAccessLogSetting(config *xray.Config) error {
 }
 
 func (s *AccessIPService) upsertRecord(event *accessIPEvent) error {
-	db := database.GetDB()
-	record := &model.AccessIPRecord{}
-	err := db.Where("source_ip = ? AND last_port = ?", event.SourceIP, event.Port).First(record).Error
-	if database.IsNotFound(err) {
-		record.SourceIP = event.SourceIP
-		record.LastPort = event.Port
-		record.HitCount = 1
-		record.FirstSeen = event.SeenAt
-		record.LastSeen = event.SeenAt
-		return db.Create(record).Error
-	}
-	if err != nil {
-		return err
-	}
+	return database.WithWriteLock(func() error {
+		db := database.GetDB()
+		record := &model.AccessIPRecord{}
+		err := db.Where("source_ip = ? AND last_port = ?", event.SourceIP, event.Port).First(record).Error
+		if database.IsNotFound(err) {
+			record.SourceIP = event.SourceIP
+			record.LastPort = event.Port
+			record.HitCount = 1
+			record.FirstSeen = event.SeenAt
+			record.LastSeen = event.SeenAt
+			return db.Create(record).Error
+		}
+		if err != nil {
+			return err
+		}
 
-	record.LastPort = event.Port
-	record.HitCount++
-	if record.FirstSeen == 0 || event.SeenAt < record.FirstSeen {
-		record.FirstSeen = event.SeenAt
-	}
-	if event.SeenAt >= record.LastSeen {
-		record.LastSeen = event.SeenAt
-	}
-	return db.Save(record).Error
+		record.LastPort = event.Port
+		record.HitCount++
+		if record.FirstSeen == 0 || event.SeenAt < record.FirstSeen {
+			record.FirstSeen = event.SeenAt
+		}
+		if event.SeenAt >= record.LastSeen {
+			record.LastSeen = event.SeenAt
+		}
+		return db.Save(record).Error
+	})
 }
 
 func (s *AccessIPService) dumpSummary() error {

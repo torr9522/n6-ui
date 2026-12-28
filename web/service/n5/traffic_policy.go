@@ -319,6 +319,7 @@ func (s *TrafficPolicyService) ListRules(policyId int) ([]*n5model.TrafficPolicy
 const (
 	simpleManagedExecRemarkPrefix   = "n5-simple-exec|"
 	simpleManagedLegacyRemarkPrefix = "n5-simple|"
+	simpleManagedGroupRemarkPrefix  = "n5-simple-group|"
 )
 
 func isSimpleExecutionTrafficPolicyRemark(remark string) bool {
@@ -329,8 +330,14 @@ func isLegacySimpleTrafficPolicyRemark(remark string) bool {
 	return strings.HasPrefix(strings.TrimSpace(remark), simpleManagedLegacyRemarkPrefix)
 }
 
+func isSimpleRuleGroupTrafficPolicyRemark(remark string) bool {
+	return strings.HasPrefix(strings.TrimSpace(remark), simpleManagedGroupRemarkPrefix)
+}
+
 func isSimpleManagedTrafficPolicyRemark(remark string) bool {
-	return isSimpleExecutionTrafficPolicyRemark(remark) || isLegacySimpleTrafficPolicyRemark(remark)
+	return isSimpleExecutionTrafficPolicyRemark(remark) ||
+		isLegacySimpleTrafficPolicyRemark(remark) ||
+		isSimpleRuleGroupTrafficPolicyRemark(remark)
 }
 
 func isOrdinaryTrafficPolicyRemark(remark string) bool {

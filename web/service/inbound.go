@@ -333,15 +333,17 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) error {
 	if err := s.NormalizeStreamSettings(inbound); err != nil {
 		return err
 	}
-	exist, err := s.checkPortExist(inbound.Port, 0)
-	if err != nil {
-		return err
-	}
-	if exist {
-		return common.NewError("端口已存在:", inbound.Port)
-	}
-	db := database.GetDB()
-	return db.Save(inbound).Error
+	return database.WithWriteLock(func() error {
+		exist, err := s.checkPortExist(inbound.Port, 0)
+		if err != nil {
+			return err
+		}
+		if exist {
+			return common.NewError("端口已存在:", inbound.Port)
+		}
+		db := database.GetDB()
+		return db.Save(inbound).Error
+	})
 }
 
 func (s *InboundService) AddInbounds(inbounds []*model.Inbound) error {
@@ -366,25 +368,16 @@ func (s *InboundService) AddInbounds(inbounds []*model.Inbound) error {
 		}
 	}
 
-	db := database.GetDB()
-	tx := db.Begin()
-	var err error
-	defer func() {
-		if err == nil {
-			tx.Commit()
-		} else {
-			tx.Rollback()
-		}
-	}()
-
-	for _, inbound := range inbounds {
-		err = tx.Save(inbound).Error
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return database.WithWriteLock(func() error {
+		return database.GetDB().Transaction(func(tx *gorm.DB) error {
+			for _, inbound := range inbounds {
+				if err := tx.Save(inbound).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
 }
 
 func (s *InboundService) DelInbound(id int) error {
@@ -511,45 +504,41 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) error {
 	oldInbound.Sniffing = inbound.Sniffing
 	oldInbound.Tag = fmt.Sprintf("inbound-%v", inbound.Port)
 
-	db := database.GetDB()
-	return db.Save(oldInbound).Error
+	return database.WithWriteLock(func() error {
+		return database.GetDB().Save(oldInbound).Error
+	})
 }
 
-func (s *InboundService) AddTraffic(traffics []*xray.Traffic) (err error) {
+func (s *InboundService) AddTraffic(traffics []*xray.Traffic) error {
 	if len(traffics) == 0 {
 		return nil
 	}
-	db := database.GetDB()
-	db = db.Model(model.Inbound{})
-	tx := db.Begin()
-	defer func() {
-		if err != nil {
-			tx.Rollback()
-		} else {
-			tx.Commit()
-		}
-	}()
-	for _, traffic := range traffics {
-		if traffic.IsInbound {
-			err = tx.Where("tag = ?", traffic.Tag).
-				UpdateColumn("up", gorm.Expr("up + ?", traffic.Up)).
-				UpdateColumn("down", gorm.Expr("down + ?", traffic.Down)).
-				Error
-			if err != nil {
-				return
+	return database.WithWriteLock(func() error {
+		return database.GetDB().Transaction(func(tx *gorm.DB) error {
+			for _, traffic := range traffics {
+				if traffic.IsInbound {
+					if err := tx.Model(model.Inbound{}).Where("tag = ?", traffic.Tag).
+						UpdateColumn("up", gorm.Expr("up + ?", traffic.Up)).
+						UpdateColumn("down", gorm.Expr("down + ?", traffic.Down)).
+						Error; err != nil {
+						return err
+					}
+				}
 			}
-		}
-	}
-	return
+			return nil
+		})
+	})
 }
 
 func (s *InboundService) DisableInvalidInbounds() (int64, error) {
-	db := database.GetDB()
-	now := time.Now().Unix() * 1000
-	result := db.Model(model.Inbound{}).
-		Where("((total > 0 and up + down >= total) or (expiry_time > 0 and expiry_time <= ?)) and enable = ?", now, true).
-		Update("enable", false)
-	err := result.Error
-	count := result.RowsAffected
+	var count int64
+	err := database.WithWriteLock(func() error {
+		now := time.Now().Unix() * 1000
+		result := database.GetDB().Model(model.Inbound{}).
+			Where("((total > 0 and up + down >= total) or (expiry_time > 0 and expiry_time <= ?)) and enable = ?", now, true).
+			Update("enable", false)
+		count = result.RowsAffected
+		return result.Error
+	})
 	return count, err
 }

@@ -310,11 +310,16 @@ func InitDB(dbPath string) error {
 	c := &gorm.Config{
 		Logger: gormLogger,
 	}
-	db, err = gorm.Open(sqlite.Open(dbPath), c)
+	dsn := buildSQLiteDSN(dbPath)
+	db, err = gorm.Open(sqlite.Open(dsn), c)
 	if err != nil {
 		return err
 	}
-	_ = db.Exec("PRAGMA busy_timeout = 5000;").Error
+	if sqlDB, sqlErr := db.DB(); sqlErr == nil && sqlDB != nil {
+		sqlDB.SetMaxOpenConns(8)
+		sqlDB.SetMaxIdleConns(4)
+	}
+	_ = db.Exec("PRAGMA busy_timeout = 10000;").Error
 
 	err = initUser()
 	if err != nil {
@@ -350,4 +355,19 @@ func GetDB() *gorm.DB {
 
 func IsNotFound(err error) bool {
 	return err == gorm.ErrRecordNotFound
+}
+
+func buildSQLiteDSN(dbPath string) string {
+	// Keep journal_mode=delete (SQLite default) so single-file x-ui.db backup/restore
+	// remains 100% compatible, while ensuring EVERY pooled connection gets busy_timeout=10000.
+	if dbPath == "" || dbPath == ":memory:" {
+		return dbPath
+	}
+	if strings.Contains(dbPath, "_busy_timeout=") {
+		return dbPath
+	}
+	if strings.Contains(dbPath, "?") {
+		return dbPath + "&_busy_timeout=10000"
+	}
+	return dbPath + "?_busy_timeout=10000"
 }
