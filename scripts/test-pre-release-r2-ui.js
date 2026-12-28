@@ -52,4 +52,30 @@ assert(rulesHtml.includes("row.syncState === 'identity_uncertain'"), 'simple_rul
 assert(rulesHtml.includes('/n5/api/simple/rule/preview-sync-group'), 'simple_rules.html must preview diff before confirming sync');
 assert(simpleHtml.includes('row.configInvalid'), 'simple.html must flag invalid historical egress');
 
+
+// 5. Parse-check inline <script> blocks in common/js.html and modified N5 templates
+const vm = require('vm');
+for (const rel of [
+  'web/html/common/js.html',
+  'web/html/n5/simple_traffic_rule_group.html',
+  'web/html/n5/simple_traffic_rules.html',
+  'web/html/n5/simple_rules.html',
+  'web/html/n5/simple.html',
+]) {
+  const html = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+  const scriptRegex = /<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi;
+  let m, idx = 0;
+  while ((m = scriptRegex.exec(html)) !== null) {
+    const code = m[1].trim();
+    if (!code) continue;
+    idx++;
+    const sanitized = code.replace(/\{\{[^{}]*\}\}/g, '""');
+    try {
+      new vm.Script(sanitized, { filename: `${rel}#script${idx}` });
+    } catch (err) {
+      assert.fail(`JS syntax error in ${rel} script #${idx}: ${err.message}`);
+    }
+  }
+}
+
 console.log('Pre-release R2 frontend & custom webBasePath regression: PASS');
