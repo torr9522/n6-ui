@@ -127,8 +127,26 @@ func (p *process) refreshAPIPort() {
 	}
 }
 
+var (
+	cachedXrayVersionMu   sync.RWMutex
+	cachedXrayVersionKey  string
+	cachedXrayVersionVal  string
+)
+
 func (p *process) refreshVersion() {
-	cmd := exec.Command(GetBinaryPath(), "-version")
+	binPath := GetBinaryPath()
+	cacheKey := ""
+	if info, err := os.Stat(binPath); err == nil {
+		cacheKey = fmt.Sprintf("%s|%d|%d", binPath, info.Size(), info.ModTime().UnixNano())
+		cachedXrayVersionMu.RLock()
+		if cachedXrayVersionKey == cacheKey && cachedXrayVersionVal != "" {
+			p.version = cachedXrayVersionVal
+			cachedXrayVersionMu.RUnlock()
+			return
+		}
+		cachedXrayVersionMu.RUnlock()
+	}
+	cmd := exec.Command(binPath, "-version")
 	data, err := cmd.Output()
 	if err != nil {
 		p.version = "Unknown"
@@ -138,6 +156,12 @@ func (p *process) refreshVersion() {
 			p.version = "Unknown"
 		} else {
 			p.version = string(datas[1])
+			if cacheKey != "" {
+				cachedXrayVersionMu.Lock()
+				cachedXrayVersionKey = cacheKey
+				cachedXrayVersionVal = p.version
+				cachedXrayVersionMu.Unlock()
+			}
 		}
 	}
 }

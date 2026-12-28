@@ -3,7 +3,6 @@ package n5
 import (
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"sort"
 	"strings"
 	"github.com/torr9522/n6-ui/database"
@@ -11,7 +10,6 @@ import (
 	n5model "github.com/torr9522/n6-ui/database/model/n5"
 	"github.com/torr9522/n6-ui/logger"
 
-	"gorm.io/gorm"
 )
 
 const InvalidTargetBlockOutboundTag = "n5-invalid-target-block"
@@ -165,50 +163,88 @@ func (s *XrayExtService) GenerateRoutingFragmentsExcluding(excludedEgressIDs map
 		return nil, err
 	}
 
+	// Batch-load referenced inbounds once to avoid N+1 SQLite queries during routing generation.
+	inboundMap := make(map[int]*legacyModel.Inbound)
+	if len(bindings) > 0 {
+		inboundList := make([]*legacyModel.Inbound, 0)
+		if err := db.Model(&legacyModel.Inbound{}).Find(&inboundList).Error; err != nil {
+			return nil, err
+		}
+		for _, item := range inboundList {
+			if item != nil {
+				inboundMap[item.Id] = item
+			}
+		}
+	}
+
 	routingRules := make([]interface{}, 0)
 	for _, binding := range bindings {
 		policy, ok := policyMap[binding.PolicyId]
 		if !ok {
 			continue
 		}
-		inbound := &legacyModel.Inbound{}
-		if err := db.Model(&legacyModel.Inbound{}).Where("id = ?", binding.InboundId).First(inbound).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				// Restored databases can contain historical bindings whose inbound no longer exists.
-				logger.Warningf("skip dangling traffic policy binding: binding_id=%d inbound_id=%d policy_id=%d", binding.Id, binding.InboundId, binding.PolicyId)
-				continue
-			}
-			return nil, err
+		inbound, exists := inboundMap[binding.InboundId]
+		if !exists || inbound == nil {
+			// Restored databases can contain historical bindings whose inbound no longer exists.
+			logger.Warningf("skip dangling traffic policy binding: binding_id=%d inbound_id=%d policy_id=%d", binding.Id, binding.InboundId, binding.PolicyId)
+			continue
 		}
 		if !inbound.Enable || inbound.Tag == "" {
 			continue
 		}
 
+		// Coalesce immediately consecutive rules with identical (inboundTag, ruleType, targetField, targetTag).
+		// Strictly preserves first-match-wins priority and never mixes domain & ip (which Xray evaluates as AND).
+		var (
+			lastRule        map[string]interface{}
+			lastRuleType    string
+			lastTargetField string
+			lastTargetTag   string
+		)
 		for _, rule := range sortedRoutingRulesForPolicy(policy, ruleMap[policy.Id]) {
-			routingRule := map[string]interface{}{
-				"type":       "field",
-				"inboundTag": []string{inbound.Tag},
-			}
+			var matchField, matchVal string
 			switch rule.RuleType {
 			case ruleTypeDomain:
-				routingRule["domain"] = []string{toDomainMatcher(rule.MatchMode, rule.MatchValue)}
+				matchField = "domain"
+				matchVal = toDomainMatcher(rule.MatchMode, rule.MatchValue)
 			case ruleTypeIP:
-				routingRule["ip"] = []string{rule.MatchValue}
+				matchField = "ip"
+				matchVal = rule.MatchValue
 			default:
 				continue
 			}
 
+			targetField := "outboundTag"
+			targetTag := ""
 			tag, isBalancer, err := resolveTargetTagWithFallback(rule.TargetType, rule.TargetId, egressMap, activePoolMap, poolFallbackOutboundTag)
 			if err != nil {
 				logger.Warningf("isolate invalid rule target to blackhole: inbound_id=%d inbound_tag=%s policy_id=%d rule_id=%d target_type=%s target_id=%d err=%v",
 					inbound.Id, inbound.Tag, policy.Id, rule.Id, rule.TargetType, rule.TargetId, err)
-				routingRule["outboundTag"] = InvalidTargetBlockOutboundTag
+				targetTag = InvalidTargetBlockOutboundTag
 			} else if isBalancer {
-				routingRule["balancerTag"] = tag
+				targetField = "balancerTag"
+				targetTag = tag
 			} else {
-				routingRule["outboundTag"] = tag
+				targetTag = tag
+			}
+
+			if lastRule != nil && lastRuleType == rule.RuleType && lastTargetField == targetField && lastTargetTag == targetTag {
+				existing := lastRule[matchField].([]string)
+				lastRule[matchField] = append(existing, matchVal)
+				continue
+			}
+
+			routingRule := map[string]interface{}{
+				"type":       "field",
+				"inboundTag": []string{inbound.Tag},
+				matchField:   []string{matchVal},
+				targetField:  targetTag,
 			}
 			routingRules = append(routingRules, routingRule)
+			lastRule = routingRule
+			lastRuleType = rule.RuleType
+			lastTargetField = targetField
+			lastTargetTag = targetTag
 		}
 
 		if policy.DefaultTargetType != "" && policy.DefaultTargetId > 0 {
