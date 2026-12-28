@@ -133,8 +133,8 @@
                 '</div>' +
                 '</a-alert>' +
                 '<a-modal v-model="detailVisible" title="配置应用失败详情" :footer="null" :width="560">' +
-                '<p style="margin-bottom:8px;"><b>当前状态：</b>[[ status && status.state === 'failed_not_running' ? 'Xray 未运行' : '已回滚并继续使用上一次有效配置' ]]</p>' +
-                '<pre style="white-space:pre-wrap;word-break:break-all;background:#f5f5f5;padding:10px;border-radius:4px;max-height:280px;overflow:auto;font-size:12px;">[[ (status && status.lastError) || '未记录详细错误信息，请查看配置历史' ]]</pre>' +
+                '<p style="margin-bottom:8px;"><b>当前状态：</b>[[ status && status.state === \'failed_not_running\' ? \'Xray 未运行\' : \'已回滚并继续使用上一次有效配置\' ]]</p>' +
+                '<pre style="white-space:pre-wrap;word-break:break-all;background:#f5f5f5;padding:10px;border-radius:4px;max-height:280px;overflow:auto;font-size:12px;">[[ (status && status.lastError) || \'未记录详细错误信息，请查看配置历史\' ]]</pre>' +
                 '<div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-end;">' +
                 '<a-button @click="detailVisible = false">关闭</a-button>' +
                 '<a-button type="primary" :loading="reapplying" @click="reapply">重新应用</a-button>' +
