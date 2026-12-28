@@ -6,6 +6,7 @@
     {{ template "commonSider" . }}
     <a-layout id="content-layout">
         <a-layout-content style="margin: 24px 16px;">
+            <n5-config-apply-banner></n5-config-apply-banner>
             <a-card title="n6-ui 分流状态" style="margin-bottom: 16px;">
                 <a-row type="flex" justify="space-between" align="middle" :gutter="8">
                     <a-col>
@@ -137,6 +138,7 @@
                                 <a-tag v-if="row.syncState === 'live'" color="blue">自动联动</a-tag>
                                 <a-tag v-else-if="row.syncState === 'snapshot_diverged'" color="orange">历史规则未同步</a-tag>
                                 <a-tag v-else-if="row.syncState === 'group_deleted'" color="red">原规则组已删除</a-tag>
+                                <a-tag v-else-if="row.syncState === 'identity_uncertain'" color="volcano">历史身份待确认</a-tag>
                                 <a-tag v-else-if="row.syncState === 'legacy_snapshot'" color="gold">历史规则</a-tag>
                             </div>
                         </template>
@@ -423,10 +425,25 @@
                     this.submitting = false;
                 }
             },
-            confirmSyncRule(row) {
+            async confirmSyncRule(row) {
+                let previewText = `将把入站「${row.inboundName}」的「${row.groupName || row.trafficLabel}」更新为当前规则组的最新域名列表，并在后续随规则组自动同步。出口「${row.egressName}」保持不变。`;
+                try {
+                    const pMsg = await HttpUtil.post('/n5/api/simple/rule/preview-sync-group', {
+                        ruleId: row.ruleId || '',
+                        targetGroupId: row.groupId || 0,
+                    });
+                    if (pMsg && pMsg.success && pMsg.obj) {
+                        const p = pMsg.obj;
+                        const addList = (p.added || []).slice(0, 6).join('、');
+                        const remList = (p.removed || []).slice(0, 6).join('、');
+                        previewText = `入站「${p.inboundName}」（出口「${p.egressName}」保持不变）将同步到规则组「${p.targetGroupName}」（当前 ${p.currentCount} 条 → 目标 ${p.targetCount} 条）。` +
+                            (addList ? ` 新增：${addList}${(p.added || []).length > 6 ? ' 等' : ''}。` : '') +
+                            (remList ? ` 移除：${remList}${(p.removed || []).length > 6 ? ' 等' : ''}。` : '');
+                    }
+                } catch (e) {}
                 this.$confirm({
                     title: '同步为自动联动规则？',
-                    content: `将把入站「${row.inboundName}」的「${row.groupName || row.trafficLabel}」更新为当前规则组的最新域名列表，并在后续随规则组自动同步。出口「${row.egressName}」保持不变。`,
+                    content: previewText,
                     okText: '确认同步',
                     cancelText: '取消',
                     onOk: () => this.syncRuleToGroup(row),

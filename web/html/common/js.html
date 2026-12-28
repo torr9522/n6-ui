@@ -17,5 +17,131 @@
 <script>
     const basePath = '{{ .base_path }}';
     axios.defaults.baseURL = basePath;
+    window.resolvePanelApiUrl = function(url) {
+        const raw = String(url || '');
+        if (/^https?:\/\//i.test(raw)) {
+            return raw;
+        }
+        const bp = (typeof basePath === 'string' && basePath) ? basePath.replace(/\/+$/, '') : '';
+        const clean = raw.replace(/^\/+/, '');
+        if (bp && ('/' + clean === bp || ('/' + clean).startsWith(bp + '/'))) {
+            return '/' + clean;
+        }
+        return (bp ? bp + '/' : '/') + clean;
+    };
+    window.refreshN5ConfigApplyBanner = function() {
+        try {
+            window.dispatchEvent(new CustomEvent('n5-config-apply-refresh'));
+        } catch (e) {}
+    };
+    if (typeof Vue !== 'undefined' && !Vue.options.components['n5-config-apply-banner']) {
+        Vue.component('n5-config-apply-banner', {
+            delimiters: ['[[', ']]'],
+            data: function() {
+                return {
+                    status: null,
+                    reapplying: false,
+                    detailVisible: false,
+                    pollTimer: null,
+                };
+            },
+            computed: {
+                isFailed: function() {
+                    return this.status && (
+                        this.status.state === 'failed_using_previous' ||
+                        this.status.state === 'failed_not_running'
+                    );
+                },
+                bannerTitle: function() {
+                    if (!this.status) return '';
+                    if (this.status.state === 'failed_not_running') {
+                        return '配置应用失败，当前 Xray 未正常运行，请检查错误详情。';
+                    }
+                    return '配置应用失败：本次修改已保存，但尚未实际生效。当前仍在使用上一次有效配置（涉及更换出口时实际可能仍走旧出口）。';
+                },
+                historyUrl: function() {
+                    return window.resolvePanelApiUrl('/n5/config-history');
+                },
+            },
+            methods: {
+                fetchStatus: async function() {
+                    try {
+                        const resp = await fetch(window.resolvePanelApiUrl('/n5/api/xray/apply-status'), {
+                            method: 'GET',
+                            credentials: 'same-origin',
+                            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                        });
+                        if (!resp.ok) return;
+                        const data = await resp.json();
+                        if (data && data.success && data.obj) {
+                            this.status = data.obj;
+                            if (this.status.state === 'pending' && !this.pollTimer) {
+                                this.pollTimer = setTimeout(() => {
+                                    this.pollTimer = null;
+                                    this.fetchStatus();
+                                }, 1500);
+                            }
+                        }
+                    } catch (e) {}
+                },
+                reapply: async function() {
+                    if (this.reapplying) return;
+                    this.reapplying = true;
+                    try {
+                        const resp = await fetch(window.resolvePanelApiUrl('/n5/api/xray/reapply'), {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                        });
+                        const data = await resp.json();
+                        if (data && data.obj) {
+                            this.status = data.obj;
+                        }
+                        if (data && data.success) {
+                            if (this.$message) this.$message.success('配置已重新应用生效');
+                            await this.fetchStatus();
+                        } else {
+                            if (this.$message) this.$message.error((data && data.msg) || '重新应用配置失败');
+                        }
+                    } catch (err) {
+                        if (this.$message) this.$message.error('重新应用请求失败: ' + (err && err.message ? err.message : String(err)));
+                    } finally {
+                        this.reapplying = false;
+                    }
+                },
+                onRefreshEvent: function() {
+                    setTimeout(() => this.fetchStatus(), 1200);
+                },
+            },
+            mounted: function() {
+                this.fetchStatus();
+                window.addEventListener('n5-config-apply-refresh', this.onRefreshEvent);
+            },
+            beforeDestroy: function() {
+                window.removeEventListener('n5-config-apply-refresh', this.onRefreshEvent);
+                if (this.pollTimer) {
+                    clearTimeout(this.pollTimer);
+                    this.pollTimer = null;
+                }
+            },
+            template: '<div v-if="isFailed" class="n5-apply-alert-wrap" style="margin-bottom: 14px;">' +
+                '<a-alert type="error" show-icon :message="bannerTitle">' +
+                '<div slot="description" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:6px;">' +
+                '<a-button size="small" @click="detailVisible = true">查看详情</a-button>' +
+                '<a-button size="small" type="primary" :loading="reapplying" @click="reapply">重新应用</a-button>' +
+                '<a :href="historyUrl" style="font-size:12px;">配置历史</a>' +
+                '</div>' +
+                '</a-alert>' +
+                '<a-modal v-model="detailVisible" title="配置应用失败详情" :footer="null" :width="560">' +
+                '<p style="margin-bottom:8px;"><b>当前状态：</b>[[ status && status.state === 'failed_not_running' ? 'Xray 未运行' : '已回滚并继续使用上一次有效配置' ]]</p>' +
+                '<pre style="white-space:pre-wrap;word-break:break-all;background:#f5f5f5;padding:10px;border-radius:4px;max-height:280px;overflow:auto;font-size:12px;">[[ (status && status.lastError) || '未记录详细错误信息，请查看配置历史' ]]</pre>' +
+                '<div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-end;">' +
+                '<a-button @click="detailVisible = false">关闭</a-button>' +
+                '<a-button type="primary" :loading="reapplying" @click="reapply">重新应用</a-button>' +
+                '</div>' +
+                '</a-modal>' +
+                '</div>',
+        });
+    }
 </script>
 {{end}}

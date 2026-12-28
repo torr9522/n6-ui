@@ -6,6 +6,7 @@
     {{ template "commonSider" . }}
     <a-layout id="content-layout">
         <a-layout-content style="margin: 24px 16px;">
+            <n5-config-apply-banner></n5-config-apply-banner>
             <a-card title="添加出口">
                 <a-form layout="vertical">
                     <a-row :gutter="12">
@@ -196,6 +197,7 @@
                     <a-table-column title="状态">
                         <template slot-scope="text, row">
                             <a-tag :color="statusColor(row.status)">[[ formatStatus(row.status) ]]</a-tag>
+                            <a-tag v-if="row.configInvalid" color="red" style="margin-left: 4px" :title="row.configError || '配置参数异常'">配置异常（已隔离阻断）</a-tag>
                             <a-tag v-if="row.enabled === false" color="red" style="margin-left: 4px">已停用</a-tag>
                         </template>
                     </a-table-column>

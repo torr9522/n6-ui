@@ -6,6 +6,7 @@
     {{ template "commonSider" . }}
     <a-layout id="content-layout">
         <a-layout-content style="margin: 24px 16px;">
+            <n5-config-apply-banner></n5-config-apply-banner>
             <a-breadcrumb style="margin-bottom: 16px;">
                 <a-breadcrumb-item><a @click="backToGroups">分流规则</a></a-breadcrumb-item>
                 <a-breadcrumb-item>[[ group ? group.name : '管理规则' ]]</a-breadcrumb-item>
@@ -434,9 +435,17 @@
                     },
                 });
             },
+            resolveUrl(url) {
+                if (typeof window.resolvePanelApiUrl === 'function') {
+                    return window.resolvePanelApiUrl(url);
+                }
+                const bp = (typeof basePath === 'string' && basePath) ? basePath.replace(/\/+$/, '') : '';
+                const clean = String(url || '').replace(/^\/+/, '');
+                return (bp ? bp + '/' : '/') + clean;
+            },
             async postJSON(url, payload) {
                 try {
-                    const resp = await fetch(url, {
+                    const resp = await fetch(this.resolveUrl(url), {
                         method: 'POST',
                         credentials: 'same-origin',
                         headers: {
@@ -485,14 +494,20 @@
                 }
                 this.saving = true;
                 try {
-                    const msg = await this.postJSON(`/n5/api/simple/traffic-rule-group/${this.group.id}/save`, this.buildBatchPayload());
+                    const payload = this.buildBatchPayload();
+                    if (this.saveModal.preview && this.saveModal.preview.associationDigest) {
+                        payload.expectedAssociationDigest = this.saveModal.preview.associationDigest;
+                    }
+                    const msg = await this.postJSON(`/n5/api/simple/traffic-rule-group/${this.group.id}/save`, payload);
                     if (!msg.success) {
                         return;
                     }
                     this.saveModal.visible = false;
                     const synced = (msg.obj && msg.obj.syncedCount) || 0;
-                    this.$message.success(synced > 0 ? `已保存并同步 ${synced} 条出口规则，等待自动应用` : '规则组已保存');
+                    const needRestart = Boolean(msg.obj && msg.obj.needRestart);
+                    this.$message.success(synced > 0 ? (needRestart ? `已保存并同步 ${synced} 条出口规则，等待自动应用` : `已保存并同步 ${synced} 条规则元数据`) : '规则组已保存');
                     await this.loadGroup();
+                    if (typeof window.refreshN5ConfigApplyBanner === 'function') window.refreshN5ConfigApplyBanner();
                 } finally {
                     this.saving = false;
                 }
@@ -544,6 +559,7 @@
                 try {
                     const msg = await this.postJSON(`/n5/api/simple/traffic-rule-group/${this.group.id}/apply-template-updates`, {
                         domains: this.templateModal.selected,
+                        expectedUpdatedAt: this.group ? (this.group.updatedAt || 0) : 0,
                     });
                     if (!msg.success) {
                         return;
@@ -552,6 +568,7 @@
                     const synced = (msg.obj && msg.obj.syncedCount) || 0;
                     this.$message.success(synced > 0 ? `已追加默认规则并同步 ${synced} 条出口规则` : '已追加所选默认规则');
                     await this.loadGroup();
+                    if (typeof window.refreshN5ConfigApplyBanner === 'function') window.refreshN5ConfigApplyBanner();
                 } finally {
                     this.templateModal.applying = false;
                 }
