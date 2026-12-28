@@ -175,7 +175,13 @@ func (a *TrafficRuleGroupController) applyTemplateUpdates(c *gin.Context) {
 		jsonMsg(c, "apply template updates", err)
 		return
 	}
-	res, err := a.service.ApplyTemplateUpdates(id, record.Domains)
+	var res *simpleservice.TrafficRuleGroupSaveResult
+	var err error
+	if svc, ok := a.service.(*simpleservice.TrafficRuleGroupService); ok && record.ExpectedUpdatedAt > 0 {
+		res, err = svc.ApplyTemplateUpdatesWithExpected(id, record.Domains, record.ExpectedUpdatedAt)
+	} else {
+		res, err = a.service.ApplyTemplateUpdates(id, record.Domains)
+	}
 	if err != nil {
 		jsonMsg(c, "apply template updates", err)
 		return
@@ -267,7 +273,9 @@ func (a *TrafficRuleGroupController) addRule(c *gin.Context) {
 		jsonMsg(c, "add traffic rule", err)
 		return
 	}
-	a.xrayService.SetToNeedRestart()
+	if item != nil && item.NeedRestart {
+		a.xrayService.SetToNeedRestart()
+	}
 	jsonObj(c, item, nil)
 }
 
@@ -287,7 +295,9 @@ func (a *TrafficRuleGroupController) updateRule(c *gin.Context) {
 		jsonMsg(c, "update traffic rule", err)
 		return
 	}
-	a.xrayService.SetToNeedRestart()
+	if item != nil && item.NeedRestart {
+		a.xrayService.SetToNeedRestart()
+	}
 	jsonObj(c, item, nil)
 }
 
@@ -304,8 +314,14 @@ func (a *TrafficRuleGroupController) delRule(c *gin.Context) {
 		jsonMsg(c, "delete traffic rule", common.NewError("invalid traffic rule id"))
 		return
 	}
-	err := a.service.DeleteDomainRule(payload.GroupId, ruleID)
-	if err == nil {
+	var err error
+	needRestart := false
+	if svc, ok := a.service.(*simpleservice.TrafficRuleGroupService); ok {
+		needRestart, err = svc.DeleteDomainRuleWithSync(payload.GroupId, ruleID)
+	} else {
+		err = a.service.DeleteDomainRule(payload.GroupId, ruleID)
+	}
+	if err == nil && needRestart {
 		a.xrayService.SetToNeedRestart()
 	}
 	jsonMsg(c, "delete traffic rule", err)

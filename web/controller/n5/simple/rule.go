@@ -57,6 +57,7 @@ func (a *RuleController) initRouter(g *gin.RouterGroup) {
 	apiGroup.POST("/update", a.update)
 	apiGroup.POST("/conflicts", a.conflicts)
 	apiGroup.POST("/delete", a.del)
+	apiGroup.POST("/preview-sync-group", a.previewSyncGroup)
 	apiGroup.POST("/sync-group", a.syncGroup)
 	apiGroup.GET("/n5-status", a.n5Status)
 	apiGroup.POST("/n5-status", a.updateN5Status)
@@ -217,4 +218,26 @@ func (a *RuleController) syncGroup(c *gin.Context) {
 	}
 	a.xrayService.SetToNeedRestart()
 	jsonObj(c, item, nil)
+}
+
+func (a *RuleController) previewSyncGroup(c *gin.Context) {
+	payload := struct {
+		RuleId        string `json:"ruleId" form:"ruleId"`
+		TargetGroupId int    `json:"targetGroupId" form:"targetGroupId"`
+	}{}
+	if err := c.ShouldBind(&payload); err != nil {
+		jsonMsg(c, "preview sync simple rule", err)
+		return
+	}
+	svc, ok := a.service.(*simpleservice.RuleService)
+	if !ok {
+		jsonMsg(c, "preview sync simple rule", nil)
+		return
+	}
+	preview, err := svc.PreviewSyncSimpleRuleToGroup(payload.RuleId, payload.TargetGroupId)
+	if err != nil {
+		jsonMsg(c, "preview sync simple rule", err)
+		return
+	}
+	jsonObj(c, preview, nil)
 }

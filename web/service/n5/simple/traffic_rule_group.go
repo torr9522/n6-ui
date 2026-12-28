@@ -19,6 +19,7 @@ const (
 
 type TrafficRuleGroup struct {
 	Id            int                     `json:"id"`
+	GroupUid      string                  `json:"groupUid"`
 	Name          string                  `json:"name"`
 	GroupType     string                  `json:"groupType"`
 	GroupLabel    string                  `json:"groupLabel"`
@@ -46,10 +47,12 @@ type TrafficRuleGroupRule struct {
 	DisplayValue string `json:"displayValue"`
 	Enabled      bool   `json:"enabled"`
 	SortOrder    int    `json:"sortOrder"`
+	NeedRestart  bool   `json:"needRestart,omitempty"`
 }
 
 type TrafficRuleGroupOption struct {
 	Id        int    `json:"id"`
+	GroupUid  string `json:"groupUid"`
 	Name      string `json:"name"`
 	GroupType string `json:"groupType"`
 	RuleCount int    `json:"ruleCount"`
@@ -132,6 +135,9 @@ func (s *TrafficRuleGroupService) ListGroups() ([]*TrafficRuleGroup, error) {
 		if err := s.EnsureBuiltinGroups(); err != nil {
 			return nil, err
 		}
+		if err := s.EnsureGroupIdentitiesAndSnapshots(); err != nil {
+			return nil, err
+		}
 	}
 	policies, err := s.getPolicyService().List()
 	if err != nil {
@@ -169,6 +175,7 @@ func (s *TrafficRuleGroupService) ListGroupOptions() ([]*TrafficRuleGroupOption,
 		}
 		items = append(items, &TrafficRuleGroupOption{
 			Id:        group.Id,
+			GroupUid:  group.GroupUid,
 			Name:      group.Name,
 			GroupType: group.GroupType,
 			RuleCount: group.RuleCount,
@@ -179,6 +186,9 @@ func (s *TrafficRuleGroupService) ListGroupOptions() ([]*TrafficRuleGroupOption,
 }
 
 func (s *TrafficRuleGroupService) GetGroup(id int) (*TrafficRuleGroup, error) {
+	if s.db == nil {
+		_ = s.EnsureGroupIdentitiesAndSnapshots()
+	}
 	policy, meta, err := s.getGroupPolicy(id)
 	if err != nil {
 		return nil, err
@@ -193,6 +203,9 @@ func (s *TrafficRuleGroupService) GetGroup(id int) (*TrafficRuleGroup, error) {
 func (s *TrafficRuleGroupService) CreateGroup(req *CreateTrafficRuleGroupRequest) (*TrafficRuleGroup, error) {
 	if s.db == nil {
 		if err := s.EnsureBuiltinGroups(); err != nil {
+			return nil, err
+		}
+		if err := s.EnsureGroupIdentitiesAndSnapshots(); err != nil {
 			return nil, err
 		}
 	}
@@ -254,8 +267,18 @@ func (s *TrafficRuleGroupService) UpdateGroup(id int, req *UpdateTrafficRuleGrou
 		if err != nil {
 			return err
 		}
+		if err := txSvc.ensureGroupIdentitiesAndSnapshotsTx(tx); err != nil {
+			return err
+		}
+		policy, meta, err = txSvc.getGroupPolicy(id)
+		if err != nil {
+			return err
+		}
 		policy.Name = name
 		if err := tx.Save(policy).Error; err != nil {
+			return err
+		}
+		if err := bumpGroupUpdatedAtTx(tx, policy); err != nil {
 			return err
 		}
 		// Sync new group name into all live associated execution policies without altering egresses or rules
@@ -379,6 +402,9 @@ func (s *TrafficRuleGroupService) AddDomainRule(req *AddTrafficRuleDomainRequest
 	var created *TrafficRuleGroupRule
 	err = s.runWriteTx(func(tx *gorm.DB) error {
 		txSvc := s.WithDB(tx)
+		if err := txSvc.ensureGroupIdentitiesAndSnapshotsTx(tx); err != nil {
+			return err
+		}
 		policy, meta, err := txSvc.getGroupPolicy(req.GroupId)
 		if err != nil {
 			return err
@@ -417,10 +443,15 @@ func (s *TrafficRuleGroupService) AddDomainRule(req *AddTrafficRuleDomainRequest
 			}
 		}
 		enabledRules = append(enabledRules, record)
-		if _, err := txSvc.syncLiveAssociationsTx(tx, policy, policy.Name, enabledRules, contexts); err != nil {
+		if err := bumpGroupUpdatedAtTx(tx, policy); err != nil {
+			return err
+		}
+		_, activeSynced, err := txSvc.syncLiveAssociationsTx(tx, policy, meta, policy.Name, enabledRules, contexts)
+		if err != nil {
 			return err
 		}
 		created = toTrafficRuleGroupRule(record)
+		created.NeedRestart = activeSynced > 0
 		return nil
 	})
 	if err != nil {
@@ -430,11 +461,20 @@ func (s *TrafficRuleGroupService) AddDomainRule(req *AddTrafficRuleDomainRequest
 }
 
 func (s *TrafficRuleGroupService) DeleteDomainRule(groupId int, ruleId int) error {
+	_, err := s.DeleteDomainRuleWithSync(groupId, ruleId)
+	return err
+}
+
+func (s *TrafficRuleGroupService) DeleteDomainRuleWithSync(groupId int, ruleId int) (bool, error) {
 	if ruleId <= 0 {
-		return common.NewError("invalid traffic rule id")
+		return false, common.NewError("invalid traffic rule id")
 	}
-	return s.runWriteTx(func(tx *gorm.DB) error {
+	needRestart := false
+	err := s.runWriteTx(func(tx *gorm.DB) error {
 		txSvc := s.WithDB(tx)
+		if err := txSvc.ensureGroupIdentitiesAndSnapshotsTx(tx); err != nil {
+			return err
+		}
 		policy, meta, err := txSvc.getGroupPolicy(groupId)
 		if err != nil {
 			return err
@@ -444,6 +484,7 @@ func (s *TrafficRuleGroupService) DeleteDomainRule(groupId int, ruleId int) erro
 			return err
 		}
 		found := false
+		deletedWasEnabled := false
 		remainingEnabled := make([]*n5model.TrafficPolicyRule, 0, len(oldRules))
 		for _, r := range oldRules {
 			if r == nil {
@@ -451,6 +492,7 @@ func (s *TrafficRuleGroupService) DeleteDomainRule(groupId int, ruleId int) erro
 			}
 			if r.Id == ruleId {
 				found = true
+				deletedWasEnabled = r.Enabled
 				continue
 			}
 			if r.Enabled {
@@ -476,9 +518,17 @@ func (s *TrafficRuleGroupService) DeleteDomainRule(groupId int, ruleId int) erro
 		if err := tx.Delete(&n5model.TrafficPolicyRule{}, ruleId).Error; err != nil {
 			return err
 		}
-		_, err = txSvc.syncLiveAssociationsTx(tx, policy, policy.Name, remainingEnabled, contexts)
-		return err
+		if err := bumpGroupUpdatedAtTx(tx, policy); err != nil {
+			return err
+		}
+		_, activeSynced, err := txSvc.syncLiveAssociationsTx(tx, policy, meta, policy.Name, remainingEnabled, contexts)
+		if err != nil {
+			return err
+		}
+		needRestart = deletedWasEnabled && activeSynced > 0
+		return nil
 	})
+	return needRestart, err
 }
 
 func (s *TrafficRuleGroupService) UpdateDomainRule(ruleId int, req *UpdateTrafficRuleDomainRequest) (*TrafficRuleGroupRule, error) {
@@ -495,6 +545,9 @@ func (s *TrafficRuleGroupService) UpdateDomainRule(ruleId int, req *UpdateTraffi
 	var updated *TrafficRuleGroupRule
 	err = s.runWriteTx(func(tx *gorm.DB) error {
 		txSvc := s.WithDB(tx)
+		if err := txSvc.ensureGroupIdentitiesAndSnapshotsTx(tx); err != nil {
+			return err
+		}
 		policy, meta, err := txSvc.getGroupPolicy(req.GroupId)
 		if err != nil {
 			return err
@@ -530,10 +583,15 @@ func (s *TrafficRuleGroupService) UpdateDomainRule(ruleId int, req *UpdateTraffi
 				enabledRules = append(enabledRules, r)
 			}
 		}
-		if _, err := txSvc.syncLiveAssociationsTx(tx, policy, policy.Name, enabledRules, contexts); err != nil {
+		if err := bumpGroupUpdatedAtTx(tx, policy); err != nil {
+			return err
+		}
+		_, activeSynced, err := txSvc.syncLiveAssociationsTx(tx, policy, meta, policy.Name, enabledRules, contexts)
+		if err != nil {
 			return err
 		}
 		updated = toTrafficRuleGroupRule(record)
+		updated.NeedRestart = record.Enabled && activeSynced > 0
 		return nil
 	})
 	if err != nil {
@@ -546,11 +604,14 @@ func (s *TrafficRuleGroupService) EnableGroup(id int) (*TrafficRuleGroup, error)
 	var out *TrafficRuleGroup
 	err := s.runWriteTx(func(tx *gorm.DB) error {
 		txSvc := s.WithDB(tx)
-		_, meta, err := txSvc.getGroupPolicy(id)
+		policy, meta, err := txSvc.getGroupPolicy(id)
 		if err != nil {
 			return err
 		}
 		if _, err := txSvc.getPolicyService().EnablePolicy(id); err != nil {
+			return err
+		}
+		if err := bumpGroupUpdatedAtTx(tx, policy); err != nil {
 			return err
 		}
 		out, err = txSvc.GetGroupWithMeta(id, meta)
@@ -582,6 +643,9 @@ func (s *TrafficRuleGroupService) DisableGroup(id int) (*TrafficRuleGroup, error
 			return common.NewErrorf("该规则组正在被以下出口规则使用，请先解除关联后再停用（%s）", refText)
 		}
 		if _, err := txSvc.getPolicyService().DisablePolicy(id); err != nil {
+			return err
+		}
+		if err := bumpGroupUpdatedAtTx(tx, policy); err != nil {
 			return err
 		}
 		out, err = txSvc.GetGroupWithMeta(id, meta)
@@ -675,10 +739,18 @@ func (s *TrafficRuleGroupService) nextGroupRuleSortOrder(policyId int) int {
 
 type simpleRuleGroupRemark struct {
 	GroupType string
+	GroupUid  string
 }
 
 func buildSimpleRuleGroupRemark(groupType string) string {
-	return simpleRuleGroupRemarkPrefix + "type=" + normalizeSimpleGroupType(groupType)
+	gt := normalizeSimpleGroupType(groupType)
+	return buildSimpleRuleGroupRemarkWithUid(gt, ensureGroupUidValue(gt, ""))
+}
+
+func buildSimpleRuleGroupRemarkWithUid(groupType string, groupUid string) string {
+	gt := normalizeSimpleGroupType(groupType)
+	uid := ensureGroupUidValue(gt, groupUid)
+	return simpleRuleGroupRemarkPrefix + "type=" + gt + "|uid=" + uid
 }
 
 func parseSimpleRuleGroupRemark(remark string) (*simpleRuleGroupRemark, bool) {
@@ -694,6 +766,8 @@ func parseSimpleRuleGroupRemark(remark string) (*simpleRuleGroupRemark, bool) {
 		}
 		if strings.HasPrefix(part, "type=") {
 			meta.GroupType = normalizeSimpleGroupType(strings.TrimPrefix(part, "type="))
+		} else if strings.HasPrefix(part, "uid=") {
+			meta.GroupUid = strings.TrimSpace(strings.TrimPrefix(part, "uid="))
 		}
 	}
 	if !isSupportedSimpleGroupType(meta.GroupType) {
@@ -750,6 +824,7 @@ func buildTrafficRuleGroup(policy *n5model.TrafficPolicy, rules []*n5model.Traff
 	snapshotCount := countSimpleRuleSnapshots(policy.Id)
 	item := &TrafficRuleGroup{
 		Id:            policy.Id,
+		GroupUid:      meta.GroupUid,
 		Name:          policy.Name,
 		GroupType:     meta.GroupType,
 		GroupLabel:    defaultSimpleGroupName(meta.GroupType),

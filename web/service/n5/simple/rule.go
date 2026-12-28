@@ -78,6 +78,7 @@ type SimpleRule struct {
 	TrafficType     string `json:"trafficType"`
 	TrafficLabel    string `json:"trafficLabel"`
 	GroupId         int    `json:"groupId"`
+	GroupUid        string `json:"groupUid,omitempty"`
 	GroupName       string `json:"groupName"`
 	GroupType       string `json:"groupType"`
 	CustomDomain    string `json:"customDomain"`
@@ -162,6 +163,7 @@ type simpleExecutionRemark struct {
 type simpleExecutionItem struct {
 	TrafficType  string `json:"trafficType"`
 	GroupId      int    `json:"groupId,omitempty"`
+	GroupUid     string `json:"groupUid,omitempty"`
 	GroupName    string `json:"groupName,omitempty"`
 	GroupType    string `json:"groupType,omitempty"`
 	CustomDomain string `json:"customDomain,omitempty"`
@@ -298,6 +300,9 @@ func (s *RuleService) runSimpleMutationHook(stage string) error {
 }
 
 func (s *RuleService) ListSimpleRules() (*SimpleRuleListResult, error) {
+	if gs, ok := s.getGroupService().(*TrafficRuleGroupService); ok {
+		_ = gs.EnsureGroupIdentitiesAndSnapshots()
+	}
 	policies, err := s.getPolicyService().List()
 	if err != nil {
 		return nil, err
@@ -763,21 +768,29 @@ func (s *RuleService) updateSimpleRule(ruleID string, req *CreateSimpleRuleReque
 	if err != nil {
 		return nil, err
 	}
-	// BUG-02 fix: when editing an existing group rule whose original custom group was deleted,
-	// preserve its historical snapshot metadata instead of failing or guessing another group.
+	// BUG-02 & NEW-P1-01 fix: when editing an existing group rule (e.g. changing egress),
+	// preserve its historical snapshot / group_deleted / identity_uncertain metadata instead of failing or auto-relinking.
 	var requestItem *simpleExecutionItem
 	if item.TrafficType == simpleTrafficGroup && currentGroup == nil {
+		keepMode := strings.TrimSpace(item.SyncMode)
+		if keepMode == "" {
+			keepMode = syncModeGroupDeleted
+		}
 		requestItem = &simpleExecutionItem{
 			TrafficType: simpleTrafficGroup,
 			GroupId:     item.GroupId,
+			GroupUid:    item.GroupUid,
 			GroupName:   item.GroupName,
 			GroupType:   item.GroupType,
-			SyncMode:    syncModeSnapshot,
+			SyncMode:    keepMode,
 		}
 	} else {
 		requestItem, err = s.buildExecutionItemFromRequest(req, normalizeSimpleTrafficType(req.TrafficType), currentGroup)
 		if err != nil {
 			return nil, err
+		}
+		if item.TrafficType == simpleTrafficGroup && strings.TrimSpace(item.SyncMode) != "" {
+			requestItem.SyncMode = item.SyncMode
 		}
 	}
 	if item.TrafficType == simpleTrafficCustomDomain {
@@ -989,8 +1002,10 @@ func (s *RuleService) buildExecutionItemFromRequest(req *CreateSimpleRuleRequest
 		}
 		item.GroupId = req.GroupId
 		if group != nil {
+			item.GroupUid = group.GroupUid
 			item.GroupName = group.Name
 			item.GroupType = group.GroupType
+			item.SyncMode = syncModeLive
 		}
 		return item, nil
 	case simpleTrafficCustomDomain:
@@ -1004,8 +1019,10 @@ func (s *RuleService) buildExecutionItemFromRequest(req *CreateSimpleRuleRequest
 		item.TrafficType = simpleTrafficGroup
 		if group != nil {
 			item.GroupId = group.Id
+			item.GroupUid = group.GroupUid
 			item.GroupName = group.Name
 			item.GroupType = group.GroupType
+			item.SyncMode = syncModeLive
 		} else {
 			item.GroupType = normalizeSimpleTrafficType(trafficType)
 		}
@@ -1019,13 +1036,28 @@ func (s *RuleService) resolveExecutionGroup(item *simpleExecutionItem) (*Traffic
 	if item == nil || item.TrafficType != simpleTrafficGroup {
 		return nil, nil
 	}
+	mode := strings.ToLower(strings.TrimSpace(item.SyncMode))
+	if mode == syncModeGroupDeleted || mode == syncModeIdentityUncertain {
+		return nil, nil
+	}
 	if item.GroupId > 0 {
 		group, err := s.getGroupService().GetGroup(item.GroupId)
 		if err == nil && group != nil && group.Id > 0 {
-			return group, nil
+			if itemMatchesGroup(item, group.Id, group.GroupType, group.GroupUid) {
+				return group, nil
+			}
 		}
-		// Never fall back to another custom group or trigger builtin search for a deleted custom group!
 		if !isBuiltinSimpleGroupType(item.GroupType) {
+			// If groupUid is present, also check by GroupUid in case DB ID shifted on export/import
+			if strings.TrimSpace(item.GroupUid) != "" {
+				if groups, err := s.getGroupService().ListGroups(); err == nil {
+					for _, g := range groups {
+						if g != nil && g.GroupUid == item.GroupUid {
+							return s.getGroupService().GetGroup(g.Id)
+						}
+					}
+				}
+			}
 			return nil, nil
 		}
 	}
@@ -1521,19 +1553,28 @@ func (s *RuleService) annotateSimpleRuleSyncState(row *SimpleRule, item *simpleE
 	if row == nil || item == nil || item.TrafficType != simpleTrafficGroup {
 		return
 	}
+	row.GroupUid = item.GroupUid
 	var groupPolicy *n5model.TrafficPolicy
 	var groupRules []*n5model.TrafficPolicyRule
-	if item.GroupId > 0 {
-		if p, err := s.getPolicyService().GetPolicy(item.GroupId); err == nil && p != nil {
-			if _, ok := parseSimpleRuleGroupRemark(p.Remark); ok {
-				groupPolicy = p
-				groupRules, _ = s.getPolicyService().ListRules(p.Id)
+	mode := strings.ToLower(strings.TrimSpace(item.SyncMode))
+	if mode != syncModeGroupDeleted && mode != syncModeIdentityUncertain {
+		if item.GroupId > 0 {
+			if p, err := s.getPolicyService().GetPolicy(item.GroupId); err == nil && p != nil {
+				if meta, ok := parseSimpleRuleGroupRemark(p.Remark); ok && itemMatchesGroup(item, p.Id, meta.GroupType, meta.GroupUid) {
+					groupPolicy = p
+					groupRules, _ = s.getPolicyService().ListRules(p.Id)
+				}
 			}
 		}
-	} else if isBuiltinSimpleGroupType(item.GroupType) {
-		if g, err := s.findBuiltinGroupByType(item.GroupType); err == nil && g != nil && g.Id > 0 {
-			groupPolicy, _ = s.getPolicyService().GetPolicy(g.Id)
-			groupRules, _ = s.getPolicyService().ListRules(g.Id)
+		if groupPolicy == nil && isBuiltinSimpleGroupType(item.GroupType) {
+			if g, err := s.findBuiltinGroupByType(item.GroupType); err == nil && g != nil && g.Id > 0 {
+				if p, err := s.getPolicyService().GetPolicy(g.Id); err == nil && p != nil {
+					if meta, ok := parseSimpleRuleGroupRemark(p.Remark); ok && itemMatchesGroup(item, p.Id, meta.GroupType, meta.GroupUid) {
+						groupPolicy = p
+						groupRules, _ = s.getPolicyService().ListRules(p.Id)
+					}
+				}
+			}
 		}
 	}
 	itemRules, _ := getExecutionItemRules(item, ruleMap)
@@ -1542,8 +1583,10 @@ func (s *RuleService) annotateSimpleRuleSyncState(row *SimpleRule, item *simpleE
 	switch state {
 	case assocStateGroupDeleted:
 		row.SyncHint = "原规则组已删除，当前使用历史规则"
+	case assocStateIdentityUncertain:
+		row.SyncHint = "历史规则组身份无法确认，已保守保留当前独立规则，可手动重新关联同步"
 	case assocStateSnapshotDiverged:
-		row.SyncHint = "历史规则与当前规则组不同，尚未同步"
+		row.SyncHint = "历史独立快照，不会随规则组自动变更，可点击同步"
 	case assocStateLive:
 		if groupPolicy != nil && strings.TrimSpace(groupPolicy.Name) != "" {
 			row.GroupName = groupPolicy.Name
@@ -1687,6 +1730,9 @@ func simpleExecutionItemKey(item *simpleExecutionItem) string {
 		groupType := normalizeSimpleGroupType(item.GroupType)
 		if isBuiltinSimpleGroupType(groupType) {
 			return "builtin:" + groupType
+		}
+		if uid := strings.TrimSpace(item.GroupUid); uid != "" {
+			return "group-uid:" + uid
 		}
 		if item.GroupId > 0 {
 			return "group:" + strconv.Itoa(item.GroupId)

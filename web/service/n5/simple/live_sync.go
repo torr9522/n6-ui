@@ -49,9 +49,10 @@ type SaveTrafficRuleGroupRuleInput struct {
 }
 
 type SaveTrafficRuleGroupRequest struct {
-	Name              string                          `json:"name"`
-	Rules             []SaveTrafficRuleGroupRuleInput `json:"rules"`
-	ExpectedUpdatedAt int64                           `json:"expectedUpdatedAt"`
+	Name                      string                          `json:"name"`
+	Rules                     []SaveTrafficRuleGroupRuleInput `json:"rules"`
+	ExpectedUpdatedAt         int64                           `json:"expectedUpdatedAt"`
+	ExpectedAssociationDigest string                          `json:"expectedAssociationDigest,omitempty"`
 }
 
 type TrafficRuleGroupDiff struct {
@@ -70,8 +71,10 @@ type TrafficRuleGroupConflictItem struct {
 
 type TrafficRuleGroupSavePreview struct {
 	GroupId              int                             `json:"groupId"`
+	GroupUid             string                          `json:"groupUid,omitempty"`
 	GroupName            string                          `json:"groupName"`
 	GroupUpdatedAt       int64                           `json:"groupUpdatedAt"`
+	AssociationDigest    string                          `json:"associationDigest,omitempty"`
 	Diff                 TrafficRuleGroupDiff            `json:"diff"`
 	HasChanges           bool                            `json:"hasChanges"`
 	AffectedAssociations []*TrafficRuleGroupAssociation  `json:"affectedAssociations"`
@@ -108,7 +111,8 @@ type TemplateUpdatesPreview struct {
 }
 
 type ApplyTemplateUpdatesRequest struct {
-	Domains []string `json:"domains"`
+	Domains           []string `json:"domains"`
+	ExpectedUpdatedAt int64    `json:"expectedUpdatedAt,omitempty"`
 }
 
 type SimpleRuleSyncRequest struct {
@@ -188,25 +192,57 @@ func syncStateLabel(state string, inboundDisabled bool, ruleDisabled bool, egres
 		return "历史快照未同步"
 	case assocStateGroupDeleted:
 		return "原规则组已删除"
+	case assocStateIdentityUncertain:
+		return "历史身份待确认（已独立保护）"
 	case assocStateLegacySnapshot:
 		return "历史规则"
 	default:
-		return "已关联"
+		return "历史独立规则"
 	}
 }
 
-func itemMatchesGroup(item *simpleExecutionItem, groupID int, groupType string) bool {
+func itemMatchesGroup(item *simpleExecutionItem, groupID int, groupType string, groupUid string) bool {
 	if item == nil || item.TrafficType != simpleTrafficGroup {
 		return false
 	}
-	if item.GroupId > 0 {
-		return item.GroupId == groupID
+	mode := strings.ToLower(strings.TrimSpace(item.SyncMode))
+	if mode == syncModeGroupDeleted || mode == syncModeIdentityUncertain {
+		return false
 	}
-	// Legacy n5-simple-exec| item without GroupId: ONLY match builtin group by persisted GroupType, NEVER custom or hardcoded ID.
-	return isBuiltinSimpleGroupType(groupType) && normalizeSimpleGroupType(item.GroupType) == normalizeSimpleGroupType(groupType)
+	gt := normalizeSimpleGroupType(groupType)
+	guid := strings.TrimSpace(groupUid)
+	itemUid := strings.TrimSpace(item.GroupUid)
+
+	if isBuiltinSimpleGroupType(gt) {
+		if itemUid != "" && guid != "" {
+			return itemUid == guid
+		}
+		if normalizeSimpleGroupType(item.GroupType) == gt {
+			return true
+		}
+		return item.GroupId > 0 && item.GroupId == groupID && itemUid == ""
+	}
+
+	// Custom rule group: NEVER rely solely on numeric SQLite ID when permanent groupUid exists!
+	if guid != "" {
+		return itemUid != "" && itemUid == guid
+	}
+	if itemUid != "" {
+		return false
+	}
+	return item.GroupId > 0 && item.GroupId == groupID
 }
 
 func classifyExecutionItemAgainstGroup(item *simpleExecutionItem, itemRules []*n5model.TrafficPolicyRule, group *n5model.TrafficPolicy, groupRules []*n5model.TrafficPolicyRule) (state string, added []string, removed []string) {
+	if item != nil {
+		mode := strings.ToLower(strings.TrimSpace(item.SyncMode))
+		if mode == syncModeGroupDeleted {
+			return assocStateGroupDeleted, nil, nil
+		}
+		if mode == syncModeIdentityUncertain {
+			return assocStateIdentityUncertain, nil, nil
+		}
+	}
 	if group == nil {
 		return assocStateGroupDeleted, nil, nil
 	}
@@ -220,7 +256,7 @@ func classifyExecutionItemAgainstGroup(item *simpleExecutionItem, itemRules []*n
 	if mode == syncModeSnapshot {
 		return assocStateSnapshotDiverged, added, removed
 	}
-	// Historical DB (SyncMode == ""): exact match -> automatic live association; any diff -> preserve historical snapshot!
+	// Unmigrated fallback (read-only unit calls): exact match -> live, any diff -> snapshot.
 	if len(added) == 0 && len(removed) == 0 && len(itemSigs) > 0 {
 		return assocStateLive, nil, nil
 	}
@@ -291,7 +327,7 @@ func (s *TrafficRuleGroupService) loadGroupAssociationsTx(tx *gorm.DB, groupPoli
 			}
 			ruleMap := buildRuleMap(rules)
 			for _, item := range execRemark.Items {
-				if !itemMatchesGroup(item, groupPolicy.Id, meta.GroupType) {
+				if !itemMatchesGroup(item, groupPolicy.Id, meta.GroupType, meta.GroupUid) {
 					continue
 				}
 				itemRules, err := getExecutionItemRules(item, ruleMap)
@@ -350,10 +386,15 @@ func (s *TrafficRuleGroupService) loadGroupAssociationsTx(tx *gorm.DB, groupPoli
 
 		if legacyMeta, ok := parseSimpleRuleRemark(policy.Remark); ok {
 			matched := false
-			if legacyMeta.GroupId > 0 && legacyMeta.GroupId == groupPolicy.Id {
-				matched = true
-			} else if legacyMeta.GroupId <= 0 && isBuiltinSimpleGroupType(meta.GroupType) {
+			if isBuiltinSimpleGroupType(meta.GroupType) {
 				if normalizeSimpleGroupType(legacyMeta.TrafficType) == meta.GroupType || normalizeSimpleGroupType(legacyMeta.GroupType) == meta.GroupType {
+					matched = true
+				}
+			} else if legacyMeta.GroupId > 0 && legacyMeta.GroupId == groupPolicy.Id {
+				// Conservative check for legacy n5-simple| custom group snapshot: require plausible creation order & matching name
+				nameMatch := strings.TrimSpace(legacyMeta.GroupName) != "" && strings.EqualFold(strings.TrimSpace(legacyMeta.GroupName), strings.TrimSpace(groupPolicy.Name))
+				timePlausible := groupPolicy.CreatedAt <= 0 || policy.UpdatedAt <= 0 || groupPolicy.CreatedAt <= policy.UpdatedAt+5000
+				if nameMatch && timePlausible {
 					matched = true
 				}
 			}
@@ -408,6 +449,9 @@ func (s *TrafficRuleGroupService) loadGroupAssociationsTx(tx *gorm.DB, groupPoli
 }
 
 func (s *TrafficRuleGroupService) ListGroupAssociations(groupId int) ([]*TrafficRuleGroupAssociation, error) {
+	if s.db == nil {
+		_ = s.EnsureGroupIdentitiesAndSnapshots()
+	}
 	policy, meta, err := s.getGroupPolicy(groupId)
 	if err != nil {
 		return nil, err
@@ -503,6 +547,9 @@ func (s *TrafficRuleGroupService) PreviewSaveGroup(groupId int, req *SaveTraffic
 	if req == nil {
 		return nil, common.NewError("save request is nil")
 	}
+	if s.db == nil {
+		_ = s.EnsureGroupIdentitiesAndSnapshots()
+	}
 	policy, meta, err := s.getGroupPolicy(groupId)
 	if err != nil {
 		return nil, err
@@ -597,8 +644,10 @@ func (s *TrafficRuleGroupService) PreviewSaveGroup(groupId int, req *SaveTraffic
 	hasChanges := name != policy.Name || len(diff.Added) > 0 || len(diff.Deleted) > 0 || len(diff.Toggled) > 0
 	return &TrafficRuleGroupSavePreview{
 		GroupId:              groupId,
+		GroupUid:             meta.GroupUid,
 		GroupName:            name,
 		GroupUpdatedAt:       policy.UpdatedAt,
+		AssociationDigest:    computeAssociationScopeDigest(contexts),
 		Diff:                 diff,
 		HasChanges:           hasChanges,
 		AffectedAssociations: affected,
@@ -609,8 +658,9 @@ func (s *TrafficRuleGroupService) PreviewSaveGroup(groupId int, req *SaveTraffic
 	}, nil
 }
 
-func (s *TrafficRuleGroupService) syncLiveAssociationsTx(tx *gorm.DB, groupPolicy *n5model.TrafficPolicy, newName string, enabledRules []*n5model.TrafficPolicyRule, contexts []*assocContext) (int, error) {
+func (s *TrafficRuleGroupService) syncLiveAssociationsTx(tx *gorm.DB, groupPolicy *n5model.TrafficPolicy, groupMeta *simpleRuleGroupRemark, newName string, enabledRules []*n5model.TrafficPolicyRule, contexts []*assocContext) (int, int, error) {
 	synced := 0
+	activeSynced := 0
 	for _, ctx := range contexts {
 		if ctx.assoc.SyncState != assocStateLive || ctx.execRemark == nil || ctx.item == nil {
 			continue
@@ -621,7 +671,7 @@ func (s *TrafficRuleGroupService) syncLiveAssociationsTx(tx *gorm.DB, groupPolic
 		// Delete ONLY this execution item's previous rule IDs; preserve all other items on the same inbound!
 		for _, oldRuleID := range ctx.item.RuleIDs {
 			if err := tx.Delete(&n5model.TrafficPolicyRule{}, oldRuleID).Error; err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 		}
 		// Find current max sort_order on target policy
@@ -641,27 +691,33 @@ func (s *TrafficRuleGroupService) syncLiveAssociationsTx(tx *gorm.DB, groupPolic
 				Enabled:    true,
 			}
 			if err := tx.Create(rec).Error; err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			newRuleIDs = append(newRuleIDs, rec.Id)
 		}
 
 		ctx.item.GroupId = groupPolicy.Id
+		if groupMeta != nil && strings.TrimSpace(groupMeta.GroupUid) != "" {
+			ctx.item.GroupUid = groupMeta.GroupUid
+		}
 		ctx.item.GroupName = newName
 		ctx.item.RuleIDs = newRuleIDs
 		ctx.item.SyncMode = syncModeLive
 
 		encodedRemark, _, err := buildSimpleExecutionRemark(ctx.execRemark)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		ctx.policy.Remark = encodedRemark
 		if err := tx.Save(ctx.policy).Error; err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		synced++
+		if !ctx.assoc.InboundDisabled && !ctx.assoc.RuleDisabled {
+			activeSynced++
+		}
 	}
-	return synced, nil
+	return synced, activeSynced, nil
 }
 
 func (s *TrafficRuleGroupService) SaveGroupBatch(groupId int, req *SaveTrafficRuleGroupRequest) (*TrafficRuleGroupSaveResult, error) {
@@ -676,6 +732,9 @@ func (s *TrafficRuleGroupService) SaveGroupBatch(groupId int, req *SaveTrafficRu
 	var saveRes *TrafficRuleGroupSaveResult
 	err = s.runWriteTx(func(tx *gorm.DB) error {
 		txSvc := s.WithDB(tx)
+		if err := txSvc.ensureGroupIdentitiesAndSnapshotsTx(tx); err != nil {
+			return err
+		}
 		policy, meta, err := txSvc.getGroupPolicy(groupId)
 		if err != nil {
 			return err
@@ -695,6 +754,12 @@ func (s *TrafficRuleGroupService) SaveGroupBatch(groupId int, req *SaveTrafficRu
 		if err != nil {
 			return err
 		}
+		if strings.TrimSpace(req.ExpectedAssociationDigest) != "" {
+			curDigest := computeAssociationScopeDigest(contexts)
+			if curDigest != strings.TrimSpace(req.ExpectedAssociationDigest) {
+				return common.NewError("关联入站范围已发生变化，请重新预览确认后再保存")
+			}
+		}
 		liveCount := 0
 		for _, c := range contexts {
 			if c.assoc.SyncState == assocStateLive {
@@ -712,10 +777,70 @@ func (s *TrafficRuleGroupService) SaveGroupBatch(groupId int, req *SaveTrafficRu
 			return common.NewError("该规则组正在被出口规则使用，至少需保留一条启用的规则，请先添加替代规则或解除关联")
 		}
 
+		diff := computeGroupDiff(oldRules, normRules)
+		nameChanged := name != policy.Name
+		rulesChanged := len(diff.Added) > 0 || len(diff.Deleted) > 0 || len(diff.Toggled) > 0 || len(normRules) != len(oldRules)
+		if !rulesChanged && len(normRules) == len(oldRules) {
+			for idx, nr := range normRules {
+				or := oldRules[idx]
+				if or == nil || or.MatchMode != nr.MatchMode || or.MatchValue != nr.MatchValue || or.Enabled != nr.Enabled {
+					rulesChanged = true
+					break
+				}
+			}
+		}
+		if !nameChanged && !rulesChanged {
+			groupView, err := txSvc.GetGroupWithMeta(groupId, meta)
+			if err != nil {
+				return err
+			}
+			saveRes = &TrafficRuleGroupSaveResult{
+				Group:       groupView,
+				SyncedCount: 0,
+				NeedRestart: false,
+			}
+			return nil
+		}
+
 		// Update group name
 		policy.Name = name
 		if err := tx.Save(policy).Error; err != nil {
 			return err
+		}
+		if err := bumpGroupUpdatedAtTx(tx, policy); err != nil {
+			return err
+		}
+
+		if !rulesChanged {
+			// Name-only change: sync group name metadata without rebuilding rules or restarting Xray
+			syncedNameCount := 0
+			for _, ctx := range contexts {
+				if ctx.assoc.SyncState != assocStateLive || ctx.execRemark == nil || ctx.item == nil {
+					continue
+				}
+				ctx.item.GroupName = name
+				ctx.item.GroupUid = meta.GroupUid
+				ctx.item.SyncMode = syncModeLive
+				encoded, _, err := buildSimpleExecutionRemark(ctx.execRemark)
+				if err != nil {
+					return err
+				}
+				ctx.policy.Remark = encoded
+				if err := tx.Save(ctx.policy).Error; err != nil {
+					return err
+				}
+				syncedNameCount++
+			}
+			groupView, err := txSvc.GetGroupWithMeta(groupId, meta)
+			if err != nil {
+				return err
+			}
+			saveRes = &TrafficRuleGroupSaveResult{
+				Group:       groupView,
+				SyncedCount: syncedNameCount,
+				NeedRestart: false,
+			}
+			return nil
 		}
 
 		// Replace group rules inside the same transaction
@@ -748,7 +873,8 @@ func (s *TrafficRuleGroupService) SaveGroupBatch(groupId int, req *SaveTrafficRu
 			}
 		}
 
-		syncedCount, err := txSvc.syncLiveAssociationsTx(tx, policy, name, enabledGroupRules, contexts)
+		effectiveRulesChanged := len(diff.Added) > 0 || len(diff.Deleted) > 0 || len(diff.Toggled) > 0
+		syncedCount, activeSynced, err := txSvc.syncLiveAssociationsTx(tx, policy, meta, name, enabledGroupRules, contexts)
 		if err != nil {
 			return err
 		}
@@ -760,7 +886,7 @@ func (s *TrafficRuleGroupService) SaveGroupBatch(groupId int, req *SaveTrafficRu
 		saveRes = &TrafficRuleGroupSaveResult{
 			Group:       groupView,
 			SyncedCount: syncedCount,
-			NeedRestart: syncedCount > 0,
+			NeedRestart: effectiveRulesChanged && activeSynced > 0,
 		}
 		return nil
 	})
@@ -826,12 +952,22 @@ func (s *TrafficRuleGroupService) GetTemplateUpdates(groupId int) (*TemplateUpda
 }
 
 func (s *TrafficRuleGroupService) ApplyTemplateUpdates(groupId int, selectedDomains []string) (*TrafficRuleGroupSaveResult, error) {
+	return s.ApplyTemplateUpdatesWithExpected(groupId, selectedDomains, 0)
+}
+
+func (s *TrafficRuleGroupService) ApplyTemplateUpdatesWithExpected(groupId int, selectedDomains []string, expectedUpdatedAt int64) (*TrafficRuleGroupSaveResult, error) {
 	var saveRes *TrafficRuleGroupSaveResult
 	err := s.runWriteTx(func(tx *gorm.DB) error {
 		txSvc := s.WithDB(tx)
+		if err := txSvc.ensureGroupIdentitiesAndSnapshotsTx(tx); err != nil {
+			return err
+		}
 		policy, meta, err := txSvc.getGroupPolicy(groupId)
 		if err != nil {
 			return err
+		}
+		if expectedUpdatedAt > 0 && policy.UpdatedAt != expectedUpdatedAt {
+			return common.NewError("数据已发生变化，请刷新后重试")
 		}
 		if !isBuiltinSimpleGroupType(meta.GroupType) {
 			return common.NewError("仅内置规则组支持检查默认规则更新")
@@ -894,7 +1030,11 @@ func (s *TrafficRuleGroupService) ApplyTemplateUpdates(groupId int, selectedDoma
 		}
 
 		syncedCount := 0
+		activeSynced := 0
 		if addedCount > 0 {
+			if err := bumpGroupUpdatedAtTx(tx, policy); err != nil {
+				return err
+			}
 			allRules, err := txSvc.getPolicyService().ListRules(groupId)
 			if err != nil {
 				return err
@@ -905,7 +1045,7 @@ func (s *TrafficRuleGroupService) ApplyTemplateUpdates(groupId int, selectedDoma
 					enabledRules = append(enabledRules, r)
 				}
 			}
-			syncedCount, err = txSvc.syncLiveAssociationsTx(tx, policy, policy.Name, enabledRules, contexts)
+			syncedCount, activeSynced, err = txSvc.syncLiveAssociationsTx(tx, policy, meta, policy.Name, enabledRules, contexts)
 			if err != nil {
 				return err
 			}
@@ -917,7 +1057,7 @@ func (s *TrafficRuleGroupService) ApplyTemplateUpdates(groupId int, selectedDoma
 		saveRes = &TrafficRuleGroupSaveResult{
 			Group:       groupView,
 			SyncedCount: syncedCount,
-			NeedRestart: syncedCount > 0,
+			NeedRestart: activeSynced > 0,
 		}
 		return nil
 	})
@@ -959,9 +1099,9 @@ func (s *RuleService) SyncSimpleRuleToGroup(ruleID string, targetGroupID int) (*
 			return nil, common.NewError("当前出口已停用，请先启用或更换出口后再同步")
 		}
 		// Check duplicate key if switching to a different group on the same inbound
-		if gid != item.GroupId {
-			testItem := &simpleExecutionItem{TrafficType: simpleTrafficGroup, GroupId: group.Id, GroupType: group.GroupType}
-			if findExecutionItemByKey(ctx.ExecRemark, simpleExecutionItemKey(testItem)) != nil {
+		if gid != item.GroupId || (group.GroupUid != "" && item.GroupUid != "" && group.GroupUid != item.GroupUid) {
+			testItem := &simpleExecutionItem{TrafficType: simpleTrafficGroup, GroupId: group.Id, GroupUid: group.GroupUid, GroupType: group.GroupType}
+			if existing := findExecutionItemByKey(ctx.ExecRemark, simpleExecutionItemKey(testItem)); existing != nil && existing != item {
 				return nil, common.NewError("该入站已关联目标规则组")
 			}
 		}
@@ -976,6 +1116,7 @@ func (s *RuleService) SyncSimpleRuleToGroup(ruleID string, targetGroupID int) (*
 			return nil, err
 		}
 		item.GroupId = group.Id
+		item.GroupUid = group.GroupUid
 		item.GroupName = group.Name
 		item.GroupType = group.GroupType
 		item.RuleIDs = newIDs
@@ -991,4 +1132,53 @@ func (s *RuleService) SyncSimpleRuleToGroup(ruleID string, targetGroupID int) (*
 		}
 		return row, nil
 	})
+}
+
+
+func (s *RuleService) PreviewSyncSimpleRuleToGroup(ruleID string, targetGroupID int) (*SyncSimpleRulePreview, error) {
+	if gs, ok := s.getGroupService().(*TrafficRuleGroupService); ok {
+		_ = gs.EnsureGroupIdentitiesAndSnapshots()
+	}
+	ctx, item, legacy, err := s.loadSimpleRuleSelection(ruleID)
+	if err != nil {
+		return nil, err
+	}
+	if legacy || item == nil || item.TrafficType != simpleTrafficGroup {
+		return nil, common.NewError("仅支持同步或重新关联规则组类型的出口规则")
+	}
+	gid := targetGroupID
+	if gid <= 0 {
+		gid = item.GroupId
+	}
+	group, err := s.getGroupService().GetGroup(gid)
+	if err != nil || group == nil || group.Id <= 0 {
+		return nil, common.NewError("目标规则组不存在")
+	}
+	egressID, _ := executionItemEgressID(item, ctx.RuleMap)
+	egName := fmt.Sprintf("出口 #%d", egressID)
+	if eg, err := s.getEgressService().Get(egressID); err == nil && eg != nil {
+		egName = eg.Name
+	}
+	itemRules, _ := getExecutionItemRules(item, ctx.RuleMap)
+	groupPolicy, _ := s.getPolicyService().GetPolicy(group.Id)
+	groupRules, _ := s.getPolicyService().ListRules(group.Id)
+	itemSigs := enabledRuleSignatures(itemRules)
+	groupSigs := enabledRuleSignatures(groupRules)
+	added, removed := diffRuleSignatures(itemSigs, groupSigs)
+	curState, _, _ := classifyExecutionItemAgainstGroup(item, itemRules, groupPolicy, groupRules)
+	return &SyncSimpleRulePreview{
+		RuleId:          ruleID,
+		InboundId:       ctx.Inbound.Id,
+		InboundName:     simpleInboundName(ctx.Inbound),
+		EgressId:        egressID,
+		EgressName:      egName,
+		TargetGroupId:   group.Id,
+		TargetGroupUid:  group.GroupUid,
+		TargetGroupName: group.Name,
+		CurrentState:    curState,
+		Added:           added,
+		Removed:         removed,
+		CurrentCount:    len(itemSigs),
+		TargetCount:     len(groupSigs),
+	}, nil
 }
