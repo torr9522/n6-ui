@@ -1,13 +1,13 @@
 # n6-ui
 简体中文|[ENGLISH](./README_EN.md)  
 
-## n6-ui v0.1.0 Stable
+## N6-UI v0.1.4 Stable
 
 本版本已在全新 Debian 11 Bullseye amd64/x86_64 环境完成安装、真实重启、桌面与移动端验证，以及 TCP/UDP、订阅、Access IP 和数据库一致性验证。
 
 正式运行时为 n6-ui 自带的 Xray 26.5.3 amd64：
 
-`128f9c34811ee74b3770eef7010d011e3946e85dfab28f2ed1804e380461b05e`
+`a73db60b5ba3a52629368f1f25f16717381901dc2a376a048bb736a79ed63714`
 
 > 声明：该项目仅供个人学习、交流，请遵守当地法律法规,勿用于非法用途;请勿用于生产环境  
 > 声明：该项目已闭源，介意者请勿使用；如您需要开源代码，请附上您的Github Profile邮箱联系  
@@ -28,6 +28,15 @@ n6-ui 是基于 n3-ui 建立的独立二开项目，当前安装与发布源已�
 - [效果预览](#效果预览)  
 - [快捷方式](#快捷方式)  
 - [维护说明](./docs/MAINTENANCE_NOTES.md)
+- [开发接手入口 (AGENTS.md)](./AGENTS.md)
+- [项目交接文档](./docs/PROJECT_HANDOVER.md)
+- [源码架构与定位索引](./docs/ARCHITECTURE.md)
+- [分流与出口设计](./docs/ROUTING_AND_EGRESS.md)
+- [数据库与迁移指南](./docs/DATABASE_AND_MIGRATION.md)
+- [Xray 核心基线](./docs/XRAY_CORE_BASELINE.md)
+- [历史故障与修复记录](./docs/KNOWN_ISSUES_AND_FIXES.md)
+- [测试与发布指南](./docs/TESTING.md) / [发布流程](./docs/RELEASE.md)
+- [版本更新日志](./CHANGELOG.md)
 - [备份记录](./docs/BACKUP_LOG.md)
 - [Codex 接手文档](./docs/CODEX_HANDOFF.md)
 - [开发技能树](./docs/DEVELOPMENT_SKILL_TREE.md)

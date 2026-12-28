@@ -2,12 +2,12 @@
 
 [简体中文](./README.md)| ENGLISH  
 
-## n6-ui v0.1.0 Stable
+## N6-UI v0.1.4 Stable
 
 This release was validated on a fresh Debian 11 Bullseye amd64/x86_64 system, including installation, real reboot, desktop and mobile browser checks, TCP/UDP, subscriptions, Access IP, and database consistency.
 
 The official runtime is the bundled n6-ui Xray 26.5.3 amd64 binary.
-SHA256: `128f9c34811ee74b3770eef7010d011e3946e85dfab28f2ed1804e380461b05e`
+SHA256: `a73db60b5ba3a52629368f1f25f16717381901dc2a376a048bb736a79ed63714`
 
 n6-ui is an independent fork based on n3-ui, and its install/release source is now fully served from `torr9522/n6-ui`.
 Runtime compatibility with the `x-ui` ecosystem is intentionally preserved: service name, command name, paths, database, API, and Xray invocation logic remain unchanged.  
@@ -23,6 +23,12 @@ If you need more language options ,please open a issue and let me know that
 - Install command, binary name, service name, API path, and database layout are unchanged in this phase
 
 ## Developer / Maintainer Documentation
+
+- [AGENTS.md](./AGENTS.md) | [CHANGELOG.md](./CHANGELOG.md)
+- [Project Handover](./docs/PROJECT_HANDOVER.md) | [Architecture](./docs/ARCHITECTURE.md)
+- [Routing & Egress](./docs/ROUTING_AND_EGRESS.md) | [Database & Migration](./docs/DATABASE_AND_MIGRATION.md)
+- [Xray Core Baseline](./docs/XRAY_CORE_BASELINE.md) | [Known Issues & Fixes](./docs/KNOWN_ISSUES_AND_FIXES.md)
+- [Testing](./docs/TESTING.md) | [Release](./docs/RELEASE.md)
 
 - [Codex handoff](./docs/CODEX_HANDOFF.md)
 - [Development skill tree](./docs/DEVELOPMENT_SKILL_TREE.md)

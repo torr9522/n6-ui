@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - 'release/**'
   pull_request:
     branches:
       - main
@@ -33,7 +34,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 ./...
-          go test -race -count=1 ./database ./web/service ./web/service/shadowsocks ./xray/...
+          go test -race -count=1 ./database ./web/service ./web/service/n5 ./web/service/n5/simple ./web/service/shadowsocks ./xray/...
 
       - name: Xray-core Shadowsocks and singbridge race tests
         working-directory: xray-core
@@ -47,6 +48,8 @@ jobs:
           node scripts/test-socks-udp-model.js
           node scripts/test-transport-model.js
           node scripts/test-mobile-ui-layout.js
+          node scripts/test-routing-live-groups-ui.js
+          node scripts/test-pre-release-r2-ui.js
 
       - name: Build N6 panel amd64 binary
         run: |
