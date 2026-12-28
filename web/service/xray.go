@@ -297,6 +297,7 @@ func (s *XrayService) RestartXray(isForce bool) error {
 		if !isForce && p.GetConfig().Equals(xrayConfig) {
 			logger.Debug("not need to restart xray")
 			updateMergeHistory(mergeResult, n5service.XrayHistoryStatusApplied(), nil)
+			isNeedXrayRestart.Store(false)
 			recordApplySuccess(mergeHash, quarantinedCount)
 			return nil
 		}
@@ -309,6 +310,7 @@ func (s *XrayService) RestartXray(isForce bool) error {
 	err = p.Start()
 	if err == nil {
 		updateMergeHistory(mergeResult, n5service.XrayHistoryStatusApplied(), nil)
+		isNeedXrayRestart.Store(false)
 		recordApplySuccess(mergeHash, quarantinedCount)
 		return nil
 	}
