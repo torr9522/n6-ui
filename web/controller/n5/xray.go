@@ -2,11 +2,13 @@ package n5
 
 import (
 	"github.com/gin-gonic/gin"
+	coreservice "github.com/torr9522/n6-ui/web/service"
 	n5service "github.com/torr9522/n6-ui/web/service/n5"
 )
 
 type XrayController struct {
 	statusService  n5service.XrayStatusService
+	xrayService    coreservice.XrayService
 	historyService n5service.XrayHistoryService
 }
 
@@ -27,6 +29,9 @@ func (a *XrayController) initRouter(g *gin.RouterGroup) {
 	apiGroup.Use(checkLogin)
 	apiGroup.GET("/status", a.status)
 	apiGroup.POST("/status", a.status)
+	apiGroup.GET("/apply-status", a.applyStatus)
+	apiGroup.POST("/apply-status", a.applyStatus)
+	apiGroup.POST("/reapply", a.reapply)
 	apiGroup.POST("/history/list", a.historyList)
 	apiGroup.GET("/history/list", a.historyList)
 	apiGroup.POST("/egress-test/entry", a.egressTestEntry)
@@ -84,4 +89,22 @@ func (a *XrayController) egressTestEntry(c *gin.Context) {
 			"tested_at",
 		},
 	}, nil)
+}
+
+func (a *XrayController) applyStatus(c *gin.Context) {
+	jsonObj(c, a.xrayService.GetConfigApplyStatus(), nil)
+}
+
+func (a *XrayController) reapply(c *gin.Context) {
+	err := a.xrayService.RestartXray(true)
+	status := a.xrayService.GetConfigApplyStatus()
+	if err != nil {
+		c.JSON(200, gin.H{
+			"success": false,
+			"msg":     "重新应用配置失败: " + status.LastError,
+			"obj":     status,
+		})
+		return
+	}
+	jsonObj(c, status, nil)
 }

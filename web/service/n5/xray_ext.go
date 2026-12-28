@@ -20,6 +20,10 @@ type XrayExtService struct {
 }
 
 func (s *XrayExtService) GenerateOutboundFragments() ([]map[string]interface{}, error) {
+	return s.GenerateOutboundFragmentsExcluding(nil)
+}
+
+func (s *XrayExtService) GenerateOutboundFragmentsExcluding(excludedEgressIDs map[int]bool) ([]map[string]interface{}, error) {
 	db := database.GetDB()
 	egresses := make([]*n5model.Egress, 0)
 	if err := db.Model(&n5model.Egress{}).Where("enabled = ?", true).Order("id asc").Find(&egresses).Error; err != nil {
@@ -28,6 +32,10 @@ func (s *XrayExtService) GenerateOutboundFragments() ([]map[string]interface{}, 
 
 	fragments := make([]map[string]interface{}, 0, len(egresses))
 	for _, egress := range egresses {
+		if excludedEgressIDs != nil && excludedEgressIDs[egress.Id] {
+			logger.Warningf("skip quarantined invalid egress: egress_id=%d tag=%s", egress.Id, egress.Tag)
+			continue
+		}
 		obj, err := parseJSONObject(egress.OutboundJSON)
 		if err != nil {
 			logger.Warningf("skip corrupted egress outbound json: egress_id=%d tag=%s err=%v", egress.Id, egress.Tag, err)
@@ -43,6 +51,10 @@ func (s *XrayExtService) GenerateOutboundFragments() ([]map[string]interface{}, 
 }
 
 func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, error) {
+	return s.GenerateRoutingFragmentsExcluding(nil)
+}
+
+func (s *XrayExtService) GenerateRoutingFragmentsExcluding(excludedEgressIDs map[int]bool) (map[string]interface{}, error) {
 	db := database.GetDB()
 
 	egresses := make([]*n5model.Egress, 0)
@@ -51,6 +63,9 @@ func (s *XrayExtService) GenerateRoutingFragments() (map[string]interface{}, err
 	}
 	egressMap := make(map[int]*n5model.Egress, len(egresses))
 	for _, item := range egresses {
+		if excludedEgressIDs != nil && excludedEgressIDs[item.Id] {
+			continue
+		}
 		obj, err := parseJSONObject(item.OutboundJSON)
 		if err != nil {
 			continue

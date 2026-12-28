@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"github.com/torr9522/n6-ui/database"
 	n5model "github.com/torr9522/n6-ui/database/model/n5"
 	"github.com/torr9522/n6-ui/xray"
@@ -54,6 +55,10 @@ func (s *XrayMergeService) Merge(base *xray.Config) (*xray.Config, error) {
 }
 
 func (s *XrayMergeService) MergeWithMeta(base *xray.Config) (*XrayMergeResult, error) {
+	return s.MergeWithMetaExcluding(base, nil)
+}
+
+func (s *XrayMergeService) MergeWithMetaExcluding(base *xray.Config, excludedEgressIDs map[int]bool) (*XrayMergeResult, error) {
 	if base == nil {
 		base = &xray.Config{}
 	}
@@ -64,18 +69,28 @@ func (s *XrayMergeService) MergeWithMeta(base *xray.Config) (*XrayMergeResult, e
 		return nil, err
 	}
 
-	n5Outbounds, err := s.xrayExt.GenerateOutboundFragments()
+	n5Outbounds, err := s.xrayExt.GenerateOutboundFragmentsExcluding(excludedEgressIDs)
 	if err != nil {
 		return nil, err
 	}
 
-	n5Routing, err := s.xrayExt.GenerateRoutingFragments()
+	n5Routing, err := s.xrayExt.GenerateRoutingFragmentsExcluding(excludedEgressIDs)
 	if err != nil {
 		return nil, err
 	}
 	n5Routing = filterRoutingByActiveInbounds(merged, n5Routing)
 	if routingUsesOutboundTag(n5Routing, InvalidTargetBlockOutboundTag) {
-		n5Outbounds = ensureBlackholeOutbound(n5Outbounds, InvalidTargetBlockOutboundTag)
+		safeTag, needInject := resolveSafeBlackholeOutboundTag(merged, n5Outbounds, InvalidTargetBlockOutboundTag)
+		if safeTag != InvalidTargetBlockOutboundTag {
+			rewriteRoutingOutboundTag(n5Routing, InvalidTargetBlockOutboundTag, safeTag)
+		}
+		if needInject {
+			n5Outbounds = append(n5Outbounds, map[string]interface{}{
+				"tag":      safeTag,
+				"protocol": "blackhole",
+				"settings": map[string]interface{}{},
+			})
+		}
 	}
 	if err := mergeOutboundConfigs(merged, n5Outbounds); err != nil {
 		return nil, err
@@ -112,7 +127,9 @@ func (s *XrayMergeService) MergeWithMeta(base *xray.Config) (*XrayMergeResult, e
 		ConfigJSON:          configJSON,
 		ApplyStatus:         xrayHistoryStatusGenerated,
 	}
-	if err := database.GetDB().Create(history).Error; err != nil {
+	if err := database.WithWriteLock(func() error {
+		return database.GetDB().Create(history).Error
+	}); err != nil {
 		return nil, err
 	}
 
@@ -141,9 +158,11 @@ func (s *XrayMergeService) UpdateHistoryStatus(historyID int, status string, app
 		updates["apply_error"] = strings.TrimSpace(applyErr.Error())
 	}
 
-	return database.GetDB().Model(&n5model.XrayConfigHistory{}).
-		Where("id = ?", historyID).
-		Updates(updates).Error
+	return database.WithWriteLock(func() error {
+		return database.GetDB().Model(&n5model.XrayConfigHistory{}).
+			Where("id = ?", historyID).
+			Updates(updates).Error
+	})
 }
 
 func cloneXrayConfig(base *xray.Config) *xray.Config {
@@ -520,4 +539,75 @@ func ensureBlackholeOutbound(outbounds []map[string]interface{}, tag string) []m
 		"protocol": "blackhole",
 		"settings": map[string]interface{}{},
 	})
+}
+
+// resolveSafeBlackholeOutboundTag guarantees that auto-injected invalid-target
+// blackhole rules NEVER collide with any existing base or N5 outbound tag, and
+// NEVER mistake a user freedom/proxy outbound with the same tag for a blackhole.
+func resolveSafeBlackholeOutboundTag(base *xray.Config, n5Outbounds []map[string]interface{}, preferred string) (string, bool) {
+	tagProto := make(map[string]string)
+	if base != nil && len(base.OutboundConfigs) > 0 {
+		var baseList []map[string]interface{}
+		if err := json.Unmarshal(base.OutboundConfigs, &baseList); err == nil {
+			for _, ob := range baseList {
+				if t, _ := ob["tag"].(string); t != "" {
+					p, _ := ob["protocol"].(string)
+					tagProto[t] = strings.ToLower(strings.TrimSpace(p))
+				}
+			}
+		}
+	}
+	for _, ob := range n5Outbounds {
+		if t, _ := ob["tag"].(string); t != "" {
+			p, _ := ob["protocol"].(string)
+			tagProto[t] = strings.ToLower(strings.TrimSpace(p))
+		}
+	}
+
+	proto, exists := tagProto[preferred]
+	if !exists {
+		return preferred, true
+	}
+	if proto == "blackhole" {
+		return preferred, false
+	}
+	// Collision with a non-blackhole outbound (e.g., user template freedom outbound):
+	// NEVER reuse it as a blackhole and NEVER rename/overwrite the user outbound!
+	for i := 1; i <= 1000; i++ {
+		cand := fmt.Sprintf("%s-%d", preferred, i)
+		cp, cExists := tagProto[cand]
+		if !cExists {
+			return cand, true
+		}
+		if cp == "blackhole" {
+			return cand, false
+		}
+	}
+	return preferred + "-safe", true
+}
+
+func rewriteRoutingOutboundTag(extension map[string]interface{}, oldTag string, newTag string) {
+	if extension == nil || oldTag == "" || newTag == "" || oldTag == newTag {
+		return
+	}
+	if rules, err := normalizeInterfaceSlice(extension["rules"]); err == nil {
+		for _, item := range rules {
+			if rm, ok := item.(map[string]interface{}); ok {
+				if ot, _ := rm["outboundTag"].(string); ot == oldTag {
+					rm["outboundTag"] = newTag
+				}
+			}
+		}
+		extension["rules"] = rules
+	}
+	if balancers, err := normalizeInterfaceSlice(extension["balancers"]); err == nil {
+		for _, item := range balancers {
+			if bm, ok := item.(map[string]interface{}); ok {
+				if ft, _ := bm["fallbackTag"].(string); ft == oldTag {
+					bm["fallbackTag"] = newTag
+				}
+			}
+		}
+		extension["balancers"] = balancers
+	}
 }

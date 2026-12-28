@@ -55,6 +55,8 @@ type SimpleEgress struct {
 	DisplayLabel      string `json:"displayLabel"`
 	Supported         bool   `json:"supported"`
 	UnsupportedReason string `json:"unsupportedReason"`
+	ConfigInvalid     bool   `json:"configInvalid,omitempty"`
+	ConfigError       string `json:"configError,omitempty"`
 }
 
 type CreateSimpleEgressRequest struct {
@@ -352,6 +354,11 @@ func toSimpleEgress(record *n5model.Egress) *SimpleEgress {
 		item.DisplayLabel = item.Address
 	} else {
 		item.DisplayLabel = "-"
+	}
+	if err := n5service.ValidateEgressOutbound(record.Protocol, record.OutboundJSON); err != nil {
+		item.ConfigInvalid = true
+		item.ConfigError = err.Error()
+		item.Status = "invalid"
 	}
 	return item
 }

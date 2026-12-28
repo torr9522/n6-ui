@@ -74,6 +74,10 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 }
 
 func (s *XrayService) getXrayConfigWithMeta() (*xray.Config, *n5service.XrayMergeResult, error) {
+	return s.getXrayConfigWithMetaExcluding(nil)
+}
+
+func (s *XrayService) getXrayConfigWithMetaExcluding(excludedEgressIDs map[int]bool) (*xray.Config, *n5service.XrayMergeResult, error) {
 	templateConfig, err := s.settingService.GetXrayConfigTemplate()
 	if err != nil {
 		return nil, nil, err
@@ -127,7 +131,7 @@ func (s *XrayService) getXrayConfigWithMeta() (*xray.Config, *n5service.XrayMerg
 	}
 
 	mergeService := n5service.XrayMergeService{}
-	mergeResult, err := mergeService.MergeWithMeta(xrayConfig)
+	mergeResult, err := mergeService.MergeWithMetaExcluding(xrayConfig, excludedEgressIDs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -251,21 +255,49 @@ func (s *XrayService) RestartXray(isForce bool) error {
 
 	xrayConfig, mergeResult, err := s.getXrayConfigWithMeta()
 	if err != nil {
+		recordApplyFailure("", p != nil && p.IsRunning(), err)
 		return err
 	}
 
+	quarantinedCount := 0
 	err = xray.TestConfig(xrayConfig)
+	if err != nil && mergeResult != nil {
+		// NEW-P2-04: Attempt single-pass cached per-egress quarantine so a single
+		// Xray-invalid historical egress is isolated to blackhole instead of blocking all inbounds.
+		if excluded := findInvalidHistoricalEgresses(); len(excluded) > 0 {
+			if qCfg, qRes, qErr := s.getXrayConfigWithMetaExcluding(excluded); qErr == nil && qCfg != nil {
+				if qTestErr := xray.TestConfig(qCfg); qTestErr == nil {
+					updateMergeHistory(mergeResult, n5service.XrayHistoryStatusFailed(), err)
+					xrayConfig = qCfg
+					mergeResult = qRes
+					quarantinedCount = len(excluded)
+					err = nil
+				}
+			}
+		}
+	}
 	if err != nil {
 		updateMergeHistory(mergeResult, n5service.XrayHistoryStatusFailed(), err)
+		h := ""
+		if mergeResult != nil {
+			h = mergeResult.ConfigHash
+		}
+		recordApplyFailure(h, p != nil && p.IsRunning(), err)
 		return err
 	}
 	updateMergeHistory(mergeResult, n5service.XrayHistoryStatusValidated(), nil)
+
+	mergeHash := ""
+	if mergeResult != nil {
+		mergeHash = mergeResult.ConfigHash
+	}
 
 	var oldConfig *xray.Config
 	if p != nil && p.IsRunning() {
 		if !isForce && p.GetConfig().Equals(xrayConfig) {
 			logger.Debug("not need to restart xray")
 			updateMergeHistory(mergeResult, n5service.XrayHistoryStatusApplied(), nil)
+			recordApplySuccess(mergeHash, quarantinedCount)
 			return nil
 		}
 		oldConfig = p.GetConfig()
@@ -277,6 +309,7 @@ func (s *XrayService) RestartXray(isForce bool) error {
 	err = p.Start()
 	if err == nil {
 		updateMergeHistory(mergeResult, n5service.XrayHistoryStatusApplied(), nil)
+		recordApplySuccess(mergeHash, quarantinedCount)
 		return nil
 	}
 	updateMergeHistory(mergeResult, n5service.XrayHistoryStatusFailed(), err)
@@ -286,10 +319,12 @@ func (s *XrayService) RestartXray(isForce bool) error {
 		rollbackErr := rollbackProcess.Start()
 		if rollbackErr == nil {
 			p = rollbackProcess
+			recordApplyFailure(mergeHash, true, err)
 			return err
 		}
 		logger.Error("rollback xray start failed:", rollbackErr)
 	}
+	recordApplyFailure(mergeHash, false, err)
 	return err
 }
 

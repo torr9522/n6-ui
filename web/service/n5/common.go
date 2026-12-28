@@ -210,6 +210,72 @@ func parseJSONObject(raw string) (map[string]interface{}, error) {
 	return obj, nil
 }
 
+func ValidateEgressOutbound(protocol string, outboundJSON string) error {
+	obj, err := parseJSONObject(outboundJSON)
+	if err != nil {
+		return err
+	}
+	proto := normalizeProtocol(protocol)
+	if proto == "" {
+		if rawProto, ok := obj["protocol"].(string); ok {
+			proto = normalizeProtocol(rawProto)
+		}
+	}
+	return validateOutboundShape(proto, obj)
+}
+
+func validateOutboundPortValue(raw interface{}) error {
+	switch v := raw.(type) {
+	case float64:
+		if v != float64(int(v)) || v < 1 || v > 65535 {
+			return common.NewError("outbound port must be between 1 and 65535")
+		}
+		return nil
+	case int:
+		if v < 1 || v > 65535 {
+			return common.NewError("outbound port must be between 1 and 65535")
+		}
+		return nil
+	case int64:
+		if v < 1 || v > 65535 {
+			return common.NewError("outbound port must be between 1 and 65535")
+		}
+		return nil
+	default:
+		return common.NewError("outbound port must be a valid integer between 1 and 65535")
+	}
+}
+
+func validateOutboundAddressValue(raw interface{}) error {
+	addr, ok := raw.(string)
+	if !ok || strings.TrimSpace(addr) == "" {
+		return common.NewError("outbound server address is required")
+	}
+	if strings.ContainsAny(addr, " \t\r\n") {
+		return common.NewError("outbound server address contains invalid whitespace")
+	}
+	return nil
+}
+
+func validateOutboundStreamSettings(obj map[string]interface{}) error {
+	rawStream, exists := obj["streamSettings"]
+	if !exists || rawStream == nil {
+		return nil
+	}
+	stream, ok := rawStream.(map[string]interface{})
+	if !ok {
+		return common.NewError("outbound streamSettings must be an object")
+	}
+	if rawNet, ok := stream["network"].(string); ok {
+		netType := strings.ToLower(strings.TrimSpace(rawNet))
+		switch netType {
+		case "kcp", "mkcp", "http", "h2", "quic":
+			return common.NewErrorf("unsupported outbound transport network: %s", netType)
+		}
+	}
+	return nil
+}
+
 func validateOutboundShape(protocol string, obj map[string]interface{}) error {
 	if !allowedOutboundProtocols[protocol] {
 		return common.NewError("unsupported outbound protocol")
@@ -218,11 +284,84 @@ func validateOutboundShape(protocol string, obj map[string]interface{}) error {
 	if !exists || settings == nil {
 		return common.NewError("outbound settings is required")
 	}
-	if _, ok := settings.(map[string]interface{}); !ok {
+	settingsMap, ok := settings.(map[string]interface{})
+	if !ok {
 		return common.NewError("outbound settings must be an object")
 	}
+	if err := validateOutboundStreamSettings(obj); err != nil {
+		return err
+	}
 	if protocol == "shadowsocks" {
-		return validateShadowsocksOutboundSettings(settings.(map[string]interface{}))
+		return validateShadowsocksOutboundSettings(settingsMap)
+	}
+
+	switch protocol {
+	case "freedom", "blackhole":
+		return nil
+	case "socks", "http", "shadowsocks", "trojan":
+		rawServers, ok := settingsMap["servers"].([]interface{})
+		if !ok || len(rawServers) == 0 {
+			return common.NewErrorf("%s outbound settings.servers is required", protocol)
+		}
+		for _, item := range rawServers {
+			srv, ok := item.(map[string]interface{})
+			if !ok {
+				return common.NewErrorf("%s outbound server entry must be an object", protocol)
+			}
+			if err := validateOutboundAddressValue(srv["address"]); err != nil {
+				return err
+			}
+			if err := validateOutboundPortValue(srv["port"]); err != nil {
+				return err
+			}
+			if protocol == "shadowsocks" {
+				method, _ := srv["method"].(string)
+				if strings.TrimSpace(method) == "" {
+					return common.NewError("shadowsocks outbound method is required")
+				}
+				pass, _ := srv["password"].(string)
+				if strings.TrimSpace(pass) == "" {
+					return common.NewError("shadowsocks outbound password is required")
+				}
+			}
+			if protocol == "trojan" {
+				pass, _ := srv["password"].(string)
+				if strings.TrimSpace(pass) == "" {
+					return common.NewError("trojan outbound password is required")
+				}
+			}
+		}
+	case "vmess", "vless":
+		rawVnext, ok := settingsMap["vnext"].([]interface{})
+		if !ok || len(rawVnext) == 0 {
+			return common.NewErrorf("%s outbound settings.vnext is required", protocol)
+		}
+		for _, item := range rawVnext {
+			srv, ok := item.(map[string]interface{})
+			if !ok {
+				return common.NewErrorf("%s outbound vnext entry must be an object", protocol)
+			}
+			if err := validateOutboundAddressValue(srv["address"]); err != nil {
+				return err
+			}
+			if err := validateOutboundPortValue(srv["port"]); err != nil {
+				return err
+			}
+			users, ok := srv["users"].([]interface{})
+			if !ok || len(users) == 0 {
+				return common.NewErrorf("%s outbound users is required", protocol)
+			}
+			for _, u := range users {
+				um, ok := u.(map[string]interface{})
+				if !ok {
+					return common.NewErrorf("%s outbound user must be an object", protocol)
+				}
+				id, _ := um["id"].(string)
+				if strings.TrimSpace(id) == "" {
+					return common.NewErrorf("%s outbound user id is required", protocol)
+				}
+			}
+		}
 	}
 	return nil
 }
