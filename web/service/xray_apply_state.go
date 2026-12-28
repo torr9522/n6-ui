@@ -89,6 +89,7 @@ func recordApplyFailure(hash string, usingPrevious bool, err error) {
 }
 
 func (s *XrayService) GetConfigApplyStatus() *XrayConfigApplyStatus {
+	inProgress := applyInProgress.Load()
 	running := s.IsXrayRunning()
 	needRestart := isNeedXrayRestart.Load()
 
@@ -121,6 +122,20 @@ func (s *XrayService) GetConfigApplyStatus() *XrayConfigApplyStatus {
 					atMilli = hist.CreatedAt
 				}
 			}
+		}
+	}
+
+	if inProgress {
+		return &XrayConfigApplyStatus{
+			State:               ConfigApplyStatePending,
+			XrayRunning:         running,
+			NeedRestart:         true,
+			UsingPreviousConfig: false,
+			LastError:           "",
+			LastApplyAt:         atMilli,
+			LastAppliedHash:     appliedH,
+			LatestAttemptHash:   attemptH,
+			QuarantinedCount:    qCount,
 		}
 	}
 

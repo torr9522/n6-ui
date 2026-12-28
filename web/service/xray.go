@@ -14,6 +14,7 @@ import (
 var p *xray.Process
 var lock sync.Mutex
 var isNeedXrayRestart atomic.Bool
+var applyInProgress atomic.Bool
 var result string
 
 type XrayService struct {
@@ -241,6 +242,9 @@ func (s *XrayService) GetXrayTraffic() ([]*xray.Traffic, error) {
 func (s *XrayService) RestartXray(isForce bool) error {
 	lock.Lock()
 	defer lock.Unlock()
+	applyInProgress.Store(true)
+	defer applyInProgress.Store(false)
+	isNeedXrayRestart.Store(false)
 	logger.Debug("restart xray, force:", isForce)
 
 	mergeService := n5service.XrayMergeService{}
@@ -314,19 +318,20 @@ func (s *XrayService) RestartXray(isForce bool) error {
 		recordApplySuccess(mergeHash, quarantinedCount)
 		return nil
 	}
-	updateMergeHistory(mergeResult, n5service.XrayHistoryStatusFailed(), err)
+	rolledBack := false
 	if oldConfig != nil {
 		logger.Warning("new xray start failed, trying rollback:", err)
 		rollbackProcess := xray.NewProcess(oldConfig)
 		rollbackErr := rollbackProcess.Start()
 		if rollbackErr == nil {
 			p = rollbackProcess
-			recordApplyFailure(mergeHash, true, err)
-			return err
+			rolledBack = true
+		} else {
+			logger.Error("rollback xray start failed:", rollbackErr)
 		}
-		logger.Error("rollback xray start failed:", rollbackErr)
 	}
-	recordApplyFailure(mergeHash, false, err)
+	updateMergeHistory(mergeResult, n5service.XrayHistoryStatusFailed(), err)
+	recordApplyFailure(mergeHash, rolledBack, err)
 	return err
 }
 
