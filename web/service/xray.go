@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"github.com/torr9522/n6-ui/database/model"
@@ -115,6 +116,10 @@ func (s *XrayService) getXrayConfigWithMetaExcluding(excludedEgressIDs map[int]b
 		if inbound.Protocol == model.Dokodemo || inbound.Protocol == model.Tunnel {
 			allowPrivateOutboundNeeded = true
 		}
+	}
+	if len(validEnabledInbounds) > 0 && len(xrayConfig.InboundConfigs) >= len(validEnabledInbounds) {
+		startIdx := len(xrayConfig.InboundConfigs) - len(validEnabledInbounds)
+		applyAutoNATUDPRelayToConfigs(context.Background(), defaultAutoNATRelayResolver, validEnabledInbounds, xrayConfig.InboundConfigs[startIdx:])
 	}
 	if allowPrivateOutboundNeeded {
 		err = s.ensureDokodemoTunnelRouting(xrayConfig, validEnabledInbounds)

@@ -34,5 +34,7 @@
 | 28 | 早期测试探针吞咽异常样本与未捕获建链异常 | 严格记录全部尝试/失败/错误分类，禁止 `except Exception: pass` 与漏检线程退出 | 见 `docs/TESTING.md` |
 | 29 | AI 规则扩充至 26 条后多入站路由规则爆炸导致重载变慢（本轮性能专项） | `GenerateRoutingFragmentsExcluding` 合并紧邻同目标同类型规则、批量加载 `inbounds` 消除 N+1、缓存 `xray -version`；50 入站校验提速 36×–48× | `web/service/n5/xray_ext.go`, `xray/process.go`, `xray_ext_coalesce_test.go` |
 
+| 30 | 1:1 NAT 云服务器（网卡仅私网 IPv4）下 SOCKS5/Mixed 默认留空 UDP Relay 返回私网 `BND.ADDR` 导致严格 RFC 1928 / Xray / sing-box / Mihomo 客户端 UDP 失败 | 仅在运行时配置生成阶段（不写库、不改 UI、不改 Xray 核心）对 `enable && (socks/mixed) && wildcard listen && udp=true && ip=""` 节点执行网卡分类；存在公网网卡时零探测保持原生行为；纯私网网卡下复用 `install.sh` 三个 HTTPS 端点做 IPv4-only + TLS 1.2+ + 2 源共识探测、进程级缓存（5m/2m + 网卡指纹自动失效）与 singleflight 去重，失败时有界 4s 降级回原生行为 | `web/service/socks_nat_relay.go`, `web/service/xray.go`, `web/service/inbound.go`, `web/service/socks_nat_relay_test.go` |
+
 ## 未确认的外部线路观察（如实记录）
 - 历史上曾观察到“客户端 → 外部 IX 转发 → 海外落地”链路偶发分钟级中断后自动恢复的现象。经过长稳测试与协议隔离排查，**目前没有证据表明该外部现象由本面板配置或单一协议必然导致，也不能宣称本面板更新已彻底消除外部转发链路波动**。

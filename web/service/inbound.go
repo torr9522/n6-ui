@@ -104,21 +104,28 @@ func (s *InboundService) normalizeProtocolSettings(inbound *model.Inbound) {
 		}
 		inbound.Settings = string(data)
 	case model.Socks, model.Mixed:
+		var raw map[string]interface{}
+		if err := json.Unmarshal([]byte(settings), &raw); err != nil {
+			return
+		}
 		var socks socksInboundSettings
 		if err := json.Unmarshal([]byte(settings), &socks); err != nil {
 			return
 		}
 		socks.Auth = normalizeSocksAuth(socks.Auth, len(socks.Accounts) > 0)
 		udp := normalizeSocksUDPValue(socks.Udp)
-		socks.Udp = udp
-		socks.IP = strings.TrimSpace(socks.IP)
-		if !udp {
-			socks.IP = ""
+		ip := strings.TrimSpace(socks.IP)
+		raw["auth"] = socks.Auth
+		raw["udp"] = udp
+		if !udp || ip == "" {
+			delete(raw, "ip")
+		} else {
+			raw["ip"] = ip
 		}
 		if socks.Auth != "password" {
-			socks.Accounts = nil
+			delete(raw, "accounts")
 		}
-		data, err := json.Marshal(socks)
+		data, err := json.Marshal(raw)
 		if err != nil {
 			return
 		}

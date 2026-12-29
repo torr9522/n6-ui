@@ -48,3 +48,9 @@ unzip -p Xray-linux-64.zip geoip.dat > bin/geoip.dat
 unzip -p Xray-linux-64.zip geosite.dat > bin/geosite.dat
 echo "a73db60b5ba3a52629368f1f25f16717381901dc2a376a048bb736a79ed63714  bin/xray-linux-amd64" | sha256sum -c -
 ```
+
+## SOCKS5 / Mixed 1:1 NAT UDP Relay 自动公网地址适配（本地候选）
+- **实现位置**：`web/service/socks_nat_relay.go`（在 `XrayService.getXrayConfigWithMetaExcluding()` 运行时注入，位于 `xray.TestConfig` 与 `p.Stop()` 之前、SQLite 事务之外）。
+- **数据库纯净性**：自动模式下数据库不持久化自动探测到的公网 IPv4，保证单文件 `x-ui.db` 跨服务器迁移无残留旧 IP；历史遗留显式 `settings.ip="127.0.0.1"` 默认保留不静默篡改，需用户手动清空恢复自动模式。
+- **优先级**：显式手动 `UDP Relay IP` > 显式非通配 `listen`（保护 CN2/IPS 内网组网与 `127.0.0.1`）> 本机存在全局公网 IPv4 网卡（零外部探测，沿用 Xray 原生行为）> 纯私网网卡 1:1 NAT 自动探测（复用 `install.sh` 三个 HTTPS IPv4 端点、严格 2 源一致校验、4s 有界超时、5m 正缓存 / 2m 负缓存 + 网卡指纹变更失效）。
+- **已知边界**：PAT 外部端口与内部监听端口不一致、多出口或入口 IP 与出口 IP 不同的服务器、以及可上网 NAT 主机上的纯内网通配节点仍需显式指定 `listen` 或 `UDP Relay IP`。
