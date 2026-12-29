@@ -512,3 +512,31 @@ func (s *InboundService) DisableInvalidInbounds() (int64, error) {
 	})
 	return count, err
 }
+
+func (s *InboundService) HasAutoNATSocksInbound() (bool, error) {
+	db := database.GetDB()
+	var rows []struct {
+		Listen   string
+		Protocol model.Protocol
+		Settings string
+	}
+	err := db.Model(&model.Inbound{}).
+		Select("listen, protocol, settings").
+		Where("enable = ? AND protocol IN ?", true, []model.Protocol{model.Socks, model.Mixed}).
+		Find(&rows).Error
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		ib := &model.Inbound{
+			Enable:   true,
+			Listen:   row.Listen,
+			Protocol: row.Protocol,
+			Settings: row.Settings,
+		}
+		if isEligibleForAutoNATUDPRelay(ib) {
+			return true, nil
+		}
+	}
+	return false, nil
+}

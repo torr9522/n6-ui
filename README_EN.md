@@ -2,7 +2,7 @@
 
 [简体中文](./README.md)| ENGLISH  
 
-## N6-UI v0.1.5 Stable
+## N6-UI v0.1.6 Stable
 
 This release was validated on a fresh Debian 11 Bullseye amd64/x86_64 system, including installation, real reboot, desktop and mobile browser checks, TCP/UDP, subscriptions, Access IP, and database consistency.
 

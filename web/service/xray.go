@@ -13,10 +13,18 @@ import (
 )
 
 var p *xray.Process
+var runningAutoNATMeta autoNATApplyMeta
 var lock sync.Mutex
 var isNeedXrayRestart atomic.Bool
 var applyInProgress atomic.Bool
 var result string
+
+var xrayTestConfigFn = xray.TestConfig
+var xrayStartProcessFn = func(cfg *xray.Config) (*xray.Process, error) {
+	proc := xray.NewProcess(cfg)
+	err := proc.Start()
+	return proc, err
+}
 
 type XrayService struct {
 	inboundService InboundService
@@ -71,34 +79,41 @@ func (s *XrayService) GetXrayVersion() string {
 }
 
 func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
-	xrayConfig, _, err := s.getXrayConfigWithMeta()
+	xrayConfig, _, _, err := s.getXrayConfigWithNATMetaExcluding(nil)
 	return xrayConfig, err
 }
 
 func (s *XrayService) getXrayConfigWithMeta() (*xray.Config, *n5service.XrayMergeResult, error) {
-	return s.getXrayConfigWithMetaExcluding(nil)
+	cfg, res, _, err := s.getXrayConfigWithNATMetaExcluding(nil)
+	return cfg, res, err
 }
 
 func (s *XrayService) getXrayConfigWithMetaExcluding(excludedEgressIDs map[int]bool) (*xray.Config, *n5service.XrayMergeResult, error) {
+	cfg, res, _, err := s.getXrayConfigWithNATMetaExcluding(excludedEgressIDs)
+	return cfg, res, err
+}
+
+func (s *XrayService) getXrayConfigWithNATMetaExcluding(excludedEgressIDs map[int]bool) (*xray.Config, *n5service.XrayMergeResult, autoNATApplyMeta, error) {
+	var natMeta autoNATApplyMeta
 	templateConfig, err := s.settingService.GetXrayConfigTemplate()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, natMeta, err
 	}
 
 	xrayConfig := &xray.Config{}
 	err = json.Unmarshal([]byte(templateConfig), xrayConfig)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, natMeta, err
 	}
 	accessIPService := AccessIPService{}
 	err = accessIPService.ApplyAccessLogSetting(xrayConfig)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, natMeta, err
 	}
 
 	inbounds, err := s.inboundService.GetAllInbounds()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, natMeta, err
 	}
 	allowPrivateOutboundNeeded := false
 	validEnabledInbounds := make([]*model.Inbound, 0, len(inbounds))
@@ -119,30 +134,30 @@ func (s *XrayService) getXrayConfigWithMetaExcluding(excludedEgressIDs map[int]b
 	}
 	if len(validEnabledInbounds) > 0 && len(xrayConfig.InboundConfigs) >= len(validEnabledInbounds) {
 		startIdx := len(xrayConfig.InboundConfigs) - len(validEnabledInbounds)
-		applyAutoNATUDPRelayToConfigs(context.Background(), defaultAutoNATRelayResolver, validEnabledInbounds, xrayConfig.InboundConfigs[startIdx:])
+		natMeta = applyAutoNATUDPRelayToConfigs(context.Background(), defaultAutoNATRelayResolver, validEnabledInbounds, xrayConfig.InboundConfigs[startIdx:])
 	}
 	if allowPrivateOutboundNeeded {
 		err = s.ensureDokodemoTunnelRouting(xrayConfig, validEnabledInbounds)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, natMeta, err
 		}
 	}
 
 	enabled, err := s.settingService.GetN5XrayExtensionEnable()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, natMeta, err
 	}
 	if !enabled {
-		return xrayConfig, nil, nil
+		return xrayConfig, nil, natMeta, nil
 	}
 
 	mergeService := n5service.XrayMergeService{}
 	mergeResult, err := mergeService.MergeWithMetaExcluding(xrayConfig, excludedEgressIDs)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, natMeta, err
 	}
 	logger.Infof("N5 merge: outbounds=%d routing=%d bindings=%d", mergeResult.OutboundCount, mergeResult.RoutingRuleCount, mergeResult.BindingCount)
-	return mergeResult.Config, mergeResult, nil
+	return mergeResult.Config, mergeResult, natMeta, nil
 }
 
 func (s *XrayService) ensureDokodemoTunnelRouting(xrayConfig *xray.Config, inbounds []*model.Inbound) error {
@@ -262,23 +277,29 @@ func (s *XrayService) RestartXray(isForce bool) error {
 		}
 	}
 
-	xrayConfig, mergeResult, err := s.getXrayConfigWithMeta()
+	xrayConfig, mergeResult, natMeta, err := s.getXrayConfigWithNATMetaExcluding(nil)
 	if err != nil {
+		if p == nil || !p.IsRunning() {
+			runningAutoNATMeta = autoNATApplyMeta{}
+			defaultAutoNATRelayResolver.recordAppliedState(natMeta.Eligible, "")
+		}
+		if natMeta.Eligible {
+			defaultAutoNATRelayResolver.recordApplyFailure(natMeta.IP)
+		}
 		recordApplyFailure("", p != nil && p.IsRunning(), err)
 		return err
 	}
 
 	quarantinedCount := 0
-	err = xray.TestConfig(xrayConfig)
+	err = xrayTestConfigFn(xrayConfig)
 	if err != nil && mergeResult != nil {
-		// NEW-P2-04: Attempt single-pass cached per-egress quarantine so a single
-		// Xray-invalid historical egress is isolated to blackhole instead of blocking all inbounds.
 		if excluded := findInvalidHistoricalEgresses(); len(excluded) > 0 {
-			if qCfg, qRes, qErr := s.getXrayConfigWithMetaExcluding(excluded); qErr == nil && qCfg != nil {
-				if qTestErr := xray.TestConfig(qCfg); qTestErr == nil {
+			if qCfg, qRes, qNatMeta, qErr := s.getXrayConfigWithNATMetaExcluding(excluded); qErr == nil && qCfg != nil {
+				if qTestErr := xrayTestConfigFn(qCfg); qTestErr == nil {
 					updateMergeHistory(mergeResult, n5service.XrayHistoryStatusFailed(), err)
 					xrayConfig = qCfg
 					mergeResult = qRes
+					natMeta = qNatMeta
 					quarantinedCount = len(excluded)
 					err = nil
 				}
@@ -291,6 +312,13 @@ func (s *XrayService) RestartXray(isForce bool) error {
 		if mergeResult != nil {
 			h = mergeResult.ConfigHash
 		}
+		if p == nil || !p.IsRunning() {
+			runningAutoNATMeta = autoNATApplyMeta{}
+			defaultAutoNATRelayResolver.recordAppliedState(natMeta.Eligible, "")
+		}
+		if natMeta.Eligible {
+			defaultAutoNATRelayResolver.recordApplyFailure(natMeta.IP)
+		}
 		recordApplyFailure(h, p != nil && p.IsRunning(), err)
 		return err
 	}
@@ -302,11 +330,13 @@ func (s *XrayService) RestartXray(isForce bool) error {
 	}
 
 	var oldConfig *xray.Config
+	oldNATMeta := runningAutoNATMeta
 	if p != nil && p.IsRunning() {
 		if !isForce && p.GetConfig().Equals(xrayConfig) {
 			logger.Debug("not need to restart xray")
+			runningAutoNATMeta = natMeta
+			defaultAutoNATRelayResolver.recordAppliedState(natMeta.Eligible, natMeta.IP)
 			updateMergeHistory(mergeResult, n5service.XrayHistoryStatusApplied(), nil)
-			isNeedXrayRestart.Store(false)
 			recordApplySuccess(mergeHash, quarantinedCount)
 			return nil
 		}
@@ -314,26 +344,36 @@ func (s *XrayService) RestartXray(isForce bool) error {
 		p.Stop()
 	}
 
-	p = xray.NewProcess(xrayConfig)
+	newProc, err := xrayStartProcessFn(xrayConfig)
+	p = newProc
 	result = ""
-	err = p.Start()
 	if err == nil {
+		runningAutoNATMeta = natMeta
+		defaultAutoNATRelayResolver.recordAppliedState(natMeta.Eligible, natMeta.IP)
 		updateMergeHistory(mergeResult, n5service.XrayHistoryStatusApplied(), nil)
-		isNeedXrayRestart.Store(false)
 		recordApplySuccess(mergeHash, quarantinedCount)
 		return nil
 	}
 	rolledBack := false
 	if oldConfig != nil {
 		logger.Warning("new xray start failed, trying rollback:", err)
-		rollbackProcess := xray.NewProcess(oldConfig)
-		rollbackErr := rollbackProcess.Start()
+		rollbackProcess, rollbackErr := xrayStartProcessFn(oldConfig)
 		if rollbackErr == nil {
 			p = rollbackProcess
 			rolledBack = true
+			runningAutoNATMeta = oldNATMeta
+			defaultAutoNATRelayResolver.recordAppliedState(oldNATMeta.Eligible, oldNATMeta.IP)
 		} else {
 			logger.Error("rollback xray start failed:", rollbackErr)
+			runningAutoNATMeta = autoNATApplyMeta{}
+			defaultAutoNATRelayResolver.recordAppliedState(natMeta.Eligible, "")
 		}
+	} else {
+		runningAutoNATMeta = autoNATApplyMeta{}
+		defaultAutoNATRelayResolver.recordAppliedState(natMeta.Eligible, "")
+	}
+	if natMeta.Eligible {
+		defaultAutoNATRelayResolver.recordApplyFailure(natMeta.IP)
 	}
 	updateMergeHistory(mergeResult, n5service.XrayHistoryStatusFailed(), err)
 	recordApplyFailure(mergeHash, rolledBack, err)
@@ -344,6 +384,8 @@ func (s *XrayService) StopXray() error {
 	lock.Lock()
 	defer lock.Unlock()
 	logger.Debug("stop xray")
+	runningAutoNATMeta = autoNATApplyMeta{}
+	defaultAutoNATRelayResolver.recordAppliedState(false, "")
 	if s.IsXrayRunning() {
 		return p.Stop()
 	}

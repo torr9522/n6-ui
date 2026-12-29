@@ -1,5 +1,24 @@
 # Changelog — N6-UI
 
+## v0.1.6 (2026-12-29)
+
+### Long-Term Stability & Production Readiness Fixes
+- **Unified NAT Public IP Hysteresis State Machine (`web/service/socks_nat_relay.go`)**:
+  - Unified foreground `Resolve()` and background `CheckAndRefresh()` onto a single `applyProbeResultLocked()` state machine with monotonic `probeSeq` deduplication.
+  - Eliminated cache-expiry confirmation bypass: warm steady-state foreground config generation can no longer promote an unconfirmed `A -> B` candidate before the 15-second two-check consensus confirmation completes, and concurrent singleflight callers cannot double-count one probe.
+  - Decoupled singleflight network probe context from individual foreground request cancellation while respecting panel shutdown context.
+- **Exact Runtime Applied-State & Rollback Tracking (`web/service/xray.go`, `web/service/socks_nat_relay.go`)**:
+  - Removed premature `recordAppliedState()` from config construction (`applyAutoNATUDPRelayToConfigs()`), so config previews, `xray run -test` failures, and failed process starts never pollute applied state.
+  - Applied state is now committed strictly after Xray validation and startup/rollback outcomes, with bounded apply retry backoff (`30s -> 60s -> 120s -> 300s`) preventing restart storms while preserving unattended recovery.
+  - Fixed trailing `isNeedXrayRestart.Store(false)` in `RestartXray()` that could swallow concurrent user edits arriving mid-restart; cleanly clears NAT state when all inbounds are disabled/removed or Xray stops.
+- **Lightweight Background Scheduling & Clean Shutdown (`web/service/inbound.go`, `web/web.go`, `xray/process.go`)**:
+  - Replaced full-table `GetAllInbounds()` inside 15-second NAT polling with lightweight `HasAutoNATSocksInbound()` (`WHERE enable = 1 AND protocol IN ('socks', 'mixed')`), keeping pure-SS and multi-inbound servers at zero unnecessary overhead.
+  - Made delayed cron startup goroutines context-cancellable and fixed `Server.Stop()` to pass a fresh 3-second shutdown timeout to `httpServer.Shutdown()`.
+  - Synchronized `xray/process.go` process state reads/writes in N5 to eliminate historical Go data race under `-race`.
+- **Panel HTTPS Certificate Hot-Reload (`web/tls_reloader.go`, `web/web.go`)**:
+  - Replaced one-shot startup `tls.LoadX509KeyPair` with a thread-safe `GetCertificate` hot-reloader (30s throttled stat + symlink target check). Renewed panel HTTPS certs load automatically without restarting `x-ui`, while preserving the last valid certificate across transient missing-file or mid-write mismatch states.
+- **Fixed Custom Xray Core Unchanged**: SHA256 remains `a73db60b5ba3a52629368f1f25f16717381901dc2a376a048bb736a79ed63714`.
+
 ## v0.1.5 (2026-12-29)
 
 ### SOCKS5 / Mixed 1:1 NAT UDP Relay 自动公网地址适配与稳定性修复

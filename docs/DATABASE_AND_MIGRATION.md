@@ -67,3 +67,26 @@ systemctl status x-ui --no-pager
 - **TLS 证书迁移规范**：数据库中仅保存证书路径（`webCertFile`/`webKeyFile` 及 `stream_settings.tlsSettings.certificates`），不包含私钥正文；跨机或原机迁移带证书面板时，除使用 SQLite `.backup` 备份 `x-ui.db` 外，必须完整保留实际引用的证书目录、软链接目标、私钥 `0600` 权限、`/etc/x-ui/share_addresses.json` 以及 ACME 续签/重载脚本。
 - **Debian 11 构建说明**：Debian 11 系统 glibc 为 2.31，若预编译二进制在更高 glibc 环境构建，应在 Debian 11 容器或本机使用独立 Go 1.26.0 工具链（不覆盖系统 Go）按正式 Tag 源码编译。
 - **已知边界限制**：PAT 外部映射端口 != 内部监听端口、纯私网非对称多出口（入口 IP != 出口 IP）、以及可上网 NAT 主机上仅供内网使用的通配节点仍需手动填写 `listen` 或 `UDP Relay IP`。
+
+---
+
+## TLS Certificate Auto-Reload & Batch Production Migration Standard
+
+### 1. How TLS Certificate Auto-Reload Works
+- **Xray Inbound TLS (Fixed Custom Core)**:
+  - Both N5 (`128f9c34...`) and N6 (`a73db60b...`) fixed Xray 26.5.3 cores run `setupOcspTicker()` for file-path certificates (`certificateFile` + `keyFile`) whenever `oneTimeLoading` is omitted or `false`.
+  - Default reload interval is **3600 seconds (1 hour)** (or `ocspStapling` seconds if configured). Existing TCP/SSH connections are NOT dropped during reload.
+  - **Caveat**: If a certificate or key file is temporarily missing/unreadable at the exact ticker moment (`filesystem.ReadCert` error), Xray's `setupOcspTicker` returns and stops reloading until next Xray restart. Always deploy renewed certificates in-place or via atomic symlink/file replacement (as `acme.sh --install-cert` does), never `rm` followed by slow copy.
+  - When `acme.sh --install-cert` deploys directly to `/etc/x-ui/certs/<domain>/{fullchain.pem,privkey.pem}` and `oneTimeLoading` is not `true`, leaving `Le_ReloadCmd` empty does NOT block Xray from picking up renewed certificates within 1 hour, and avoids unnecessary `systemctl restart x-ui` disconnects on proxy-carried SSH sessions.
+- **Panel HTTPS (`webCertFile` / `webKeyFile`)**:
+  - As of N5 `v0.3.7` / N6 `v0.1.6`, `web/tls_reloader.go` provides a thread-safe `GetCertificate` hot-reloader (30s stat + symlink check). Panel HTTPS picks up renewed certs automatically without restarting `x-ui` and retains the last valid certificate across transient missing-file or cert/key mismatch states.
+
+### 2. Standard Batch Production Migration Procedure
+1. **Read-Only Audit First**: OS, GLIBC (`ldd --version`), NICs (public vs 1:1 NAT), current panel version, Xray SHA256, `PRAGMA integrity_check`, inbounds/egresses/policies/bindings, other web services (`caddy`/`nginx`/`r2-drive`/`dx-3fv-agent`), and all certificate paths + ACME cron/prereqs (`socat`, port 80/DNS, `Le_RealFullChainPath`, `Le_RealKeyPath`).
+2. **Independent Root-Only Backup (`0700`)**: Store under `/root/n6-migration-backup/<ip>/<ts>-before-<target>/` with online SQLite `.backup`, stopped DB snapshot, old `/usr/local/x-ui` archive, `/etc/x-ui/certs`, `/etc/x-ui/share_addresses.json`, systemd units, `/usr/bin/x-ui`, ACME configs, `SHA256SUMS`, and `ROLLBACK.md`.
+3. **Prepare Target Binary Before Stopping Old Panel**:
+   - **Debian 12+ (GLIBC >= 2.34)**: Download official GitHub Release `x-ui-linux-amd64.tar.gz` + `SHA256SUMS` and verify checksums before stopping the running service.
+   - **Debian 11 (GLIBC 2.31)**: Build natively from the exact official GitHub Release Tag using an isolated Go 1.26.0 toolchain in `/tmp` (never modify system Go) and delete the temp build dir after swap; always keep the verified official Xray binary.
+4. **Minimal-Downtime Swap & Post-Verification**:
+   - Stop `x-ui` -> take stopped DB snapshot -> atomic binary swap -> start `x-ui` (typically `< 1s`~`2.5s` downtime).
+   - Verify `integrity_check=ok`, unchanged admin/inbound hashes, preserved `auth=noauth` or custom auth, preserved custom ports/routing/AI rules, real external TCP/UDP/TLS/routing checks, and >= 5~10 min zero-extra-restart observation.

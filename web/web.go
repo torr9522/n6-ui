@@ -300,15 +300,23 @@ func (s *Server) startTask() {
 	s.cron.AddJob("@every 30s", job.NewCheckXrayRunningJob())
 
 	go func() {
-		time.Sleep(time.Second * 5)
-		// 每 10 秒统计一次流量，首次启动延迟 5 秒，与重启 xray 的时间错开
-		s.cron.AddJob("@every 10s", job.NewXrayTrafficJob())
+		select {
+		case <-time.After(time.Second * 5):
+			// 每 10 秒统计一次流量，首次启动延迟 5 秒，与重启 xray 的时间错开
+			s.cron.AddJob("@every 10s", job.NewXrayTrafficJob())
+		case <-s.ctx.Done():
+			return
+		}
 	}()
 
 	go func() {
-		time.Sleep(time.Second * 8)
-		// 每 15 秒聚合一次 access log，只保留 IP 唯一记录和累计次数
-		s.cron.AddJob("@every 15s", job.NewAccessIPJob())
+		select {
+		case <-time.After(time.Second * 8):
+			// 每 15 秒聚合一次 access log，只保留 IP 唯一记录和累计次数
+			s.cron.AddJob("@every 15s", job.NewAccessIPJob())
+		case <-s.ctx.Done():
+			return
+		}
 	}()
 
 	// 每 30 秒检查一次 inbound 流量超出和到期的情况
@@ -359,13 +367,13 @@ func (s *Server) Start() (err error) {
 		return err
 	}
 	if certFile != "" || keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		reloader, err := newTLSCertReloader(certFile, keyFile)
 		if err != nil {
 			listener.Close()
 			return err
 		}
 		c := &tls.Config{
-			Certificates: []tls.Certificate{cert},
+			GetCertificate: reloader.GetCertificate,
 		}
 		listener = network.NewAutoHttpsListener(listener)
 		listener = tls.NewListener(listener, c)
@@ -385,6 +393,7 @@ func (s *Server) Start() (err error) {
 		s.httpServer.Serve(listener)
 	}()
 
+	service.SetAutoNATBaseContext(s.ctx)
 	s.startTask()
 
 	return nil
@@ -399,7 +408,9 @@ func (s *Server) Stop() error {
 	var err1 error
 	var err2 error
 	if s.httpServer != nil {
-		err1 = s.httpServer.Shutdown(s.ctx)
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutdownCancel()
+		err1 = s.httpServer.Shutdown(shutdownCtx)
 	}
 	if s.listener != nil {
 		err2 = s.listener.Close()
