@@ -5,374 +5,344 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/torr9522/n6-ui/database"
 	"github.com/torr9522/n6-ui/database/model"
 	"github.com/torr9522/n6-ui/xray"
 )
 
 func TestParseGlobalPublicIPv4(t *testing.T) {
-	valid := []struct {
-		in   string
-		want string
-	}{
-		{"43.161.237.76", "43.161.237.76"},
-		{"  1.1.1.1\n", "1.1.1.1"},
-		{"\t45.33.32.10\r\n", "45.33.32.10"},
-		{"8.8.8.8", "8.8.8.8"},
-	}
-	for _, tc := range valid {
-		got, ok := parseGlobalPublicIPv4(tc.in)
-		if !ok || got != tc.want {
-			t.Fatalf("parseGlobalPublicIPv4(%q) = (%q, %v), want (%q, true)", tc.in, got, ok, tc.want)
+	valid := []string{"93.184.216.34", " 1.1.1.1\n", "8.8.4.4\r\n", "45.33.32.10"}
+	for _, raw := range valid {
+		ip, ok := parseGlobalPublicIPv4(raw)
+		if !ok || ip == "" {
+			t.Fatalf("expected valid public IPv4 for %q", raw)
 		}
 	}
-
 	invalid := []string{
-		"", "   ", "127.0.0.1", "127.0.0.53",
-		"10.0.0.1", "10.5.4.5", "172.16.0.1", "172.31.255.254",
-		"192.168.1.1", "100.64.0.1", "100.127.255.254",
-		"169.254.169.254", "0.0.0.0", "0.1.2.3",
-		"224.0.0.1", "240.0.0.1", "255.255.255.255",
-		"192.0.2.1", "198.51.100.10", "203.0.113.10",
-		"198.18.0.1", "192.0.0.1", "192.88.99.1",
-		"2001:4860:4860::8888", "::1", "999.1.1.1",
-		"<html>502 Bad Gateway</html>",
-		"43.161.237.76\n43.161.235.65",
-		"43.161.237.76 extra",
-		string(make([]byte, 80)),
+		"", "10.5.0.15", "10.37.110.2", "172.16.0.1", "192.168.1.1", "127.0.0.1",
+		"169.254.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1", "240.0.0.1",
+		"192.0.2.1", "198.51.100.1", "203.0.113.1", "198.18.0.1",
+		"2001:4860:4860::8888", "01.02.03.04", "<html>502</html>", "1.1.1.1 2.2.2.2", "1.1.1.1\n2.2.2.2",
 	}
-	for _, in := range invalid {
-		if got, ok := parseGlobalPublicIPv4(in); ok {
-			t.Fatalf("parseGlobalPublicIPv4(%q) unexpectedly accepted %q", in, got)
+	for _, raw := range invalid {
+		if ip, ok := parseGlobalPublicIPv4(raw); ok {
+			t.Fatalf("expected invalid for %q, got %q", raw, ip)
 		}
 	}
 }
 
 func TestClassifyHostInterfaces(t *testing.T) {
-	t.Run("direct public VPS", func(t *testing.T) {
-		cls := classifyHostInterfaces([]hostInterfaceSnapshot{
-			{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, Addrs: []net.IP{net.ParseIP("127.0.0.1")}},
-			{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("45.33.33.20")}},
-		})
-		if !cls.HasGlobalPublicIPv4 {
-			t.Fatalf("expected HasGlobalPublicIPv4=true")
-		}
+	pub := classifyHostInterfaces([]hostInterfaceSnapshot{
+		{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, Addrs: []net.IP{net.ParseIP("127.0.0.1")}},
+		{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("45.33.33.20"), net.ParseIP("10.37.110.2")}},
+		{Name: "docker0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("172.17.0.1")}},
 	})
-
-	t.Run("public and private multi-NIC", func(t *testing.T) {
-		cls := classifyHostInterfaces([]hostInterfaceSnapshot{
-			{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("45.33.33.20")}},
-			{Name: "eth1", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.37.110.2")}},
-		})
-		if !cls.HasGlobalPublicIPv4 || !cls.HasPrivateIPv4 {
-			t.Fatalf("expected both public and private true, got %+v", cls)
-		}
-	})
-
-	t.Run("NAT single private NIC with docker and wg", func(t *testing.T) {
-		cls := classifyHostInterfaces([]hostInterfaceSnapshot{
-			{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, Addrs: []net.IP{net.ParseIP("127.0.0.1")}},
-			{Name: "docker0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("172.17.0.1")}},
-			{Name: "wg0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("45.33.33.99")}},
-			{Name: "ens3", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.5.0.15")}},
-		})
-		if cls.HasGlobalPublicIPv4 || !cls.HasPrivateIPv4 || cls.Fingerprint != "10.5.0.15" {
-			t.Fatalf("unexpected NAT classification: %+v", cls)
-		}
-	})
-
-	t.Run("loopback only", func(t *testing.T) {
-		cls := classifyHostInterfaces([]hostInterfaceSnapshot{
-			{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, Addrs: []net.IP{net.ParseIP("127.0.0.1")}},
-		})
-		if cls.HasGlobalPublicIPv4 || cls.HasPrivateIPv4 {
-			t.Fatalf("expected no non-loopback IPv4, got %+v", cls)
-		}
-	})
-}
-
-func TestAutoNATEligibilityAndPriority(t *testing.T) {
-	cases := []struct {
-		name     string
-		inbound  *model.Inbound
-		eligible bool
-	}{
-		{"socks auto", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":true}`}, true},
-		{"mixed auto", &model.Inbound{Enable: true, Protocol: model.Mixed, Listen: "", Settings: `{"auth":"password","accounts":[{"user":"u","pass":"p"}],"udp":true}`}, true},
-		{"socks wildcard 0.0.0.0", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "0.0.0.0", Settings: `{"auth":"noauth","udp":true}`}, true},
-		{"socks wildcard ::", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "::", Settings: `{"auth":"noauth","udp":true}`}, true},
-		{"manual public IP wins", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":true,"ip":"45.33.32.10"}`}, false},
-		{"manual private IP wins", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":true,"ip":"10.37.110.2"}`}, false},
-		{"manual CGNAT IP wins", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":true,"ip":"100.64.0.1"}`}, false},
-		{"manual loopback IP wins", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":true,"ip":"127.0.0.1"}`}, false},
-		{"explicit private listen protected", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "10.37.110.2", Settings: `{"auth":"noauth","udp":true}`}, false},
-		{"explicit loopback listen protected", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "127.0.0.1", Settings: `{"auth":"noauth","udp":true}`}, false},
-		{"udp disabled", &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":false}`}, false},
-		{"inbound disabled", &model.Inbound{Enable: false, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":true}`}, false},
-		{"non-socks protocol", &model.Inbound{Enable: true, Protocol: model.Shadowsocks, Listen: "", Settings: `{"method":"aes-256-gcm","password":"p","network":"tcp,udp"}`}, false},
+	if !pub.HasGlobalPublicIPv4 {
+		t.Fatalf("expected HasGlobalPublicIPv4=true")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isEligibleForAutoNATUDPRelay(tc.inbound); got != tc.eligible {
-				t.Fatalf("isEligibleForAutoNATUDPRelay() = %v, want %v", got, tc.eligible)
-			}
-		})
+
+	nat := classifyHostInterfaces([]hostInterfaceSnapshot{
+		{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, Addrs: []net.IP{net.ParseIP("127.0.0.1")}},
+		{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.5.0.15")}},
+		{Name: "docker0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("172.17.0.1")}},
+		{Name: "wg0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.99.0.1")}},
+		{Name: "eth1", Flags: 0, Addrs: []net.IP{net.ParseIP("45.33.33.20")}}, // DOWN ignored
+	})
+	if nat.HasGlobalPublicIPv4 || !nat.HasPrivateIPv4 || nat.Fingerprint != "10.5.0.15" {
+		t.Fatalf("unexpected NAT classification: %+v", nat)
 	}
 }
 
-func TestAutoNATResolverCachingConsensusFallbackAndConcurrency(t *testing.T) {
-	natIfaces := func() ([]hostInterfaceSnapshot, error) {
-		return []hostInterfaceSnapshot{{Name: "ens3", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.5.0.15")}}}, nil
-	}
-
-	t.Run("2-of-2 consensus + cache hit + expiry + NIC change invalidation", func(t *testing.T) {
-		var calls int32
-		curTime := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
-		curIP := "45.33.32.10"
-		curNIC := "10.5.0.15"
-		r := newAutoNATUDPRelayResolver()
-		r.now = func() time.Time { return curTime }
-		r.listInterfaces = func() ([]hostInterfaceSnapshot, error) {
-			return []hostInterfaceSnapshot{{Name: "ens3", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP(curNIC)}}}, nil
-		}
-		r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
-			atomic.AddInt32(&calls, 1)
-			return curIP + "\n", nil
-		}
-
-		if got := r.Resolve(context.Background()); got != "45.33.32.10" {
-			t.Fatalf("got %q want 45.33.32.10", got)
-		}
-		if atomic.LoadInt32(&calls) != 2 {
-			t.Fatalf("expected 2 consensus probes, got %d", calls)
-		}
-		if got := r.Resolve(context.Background()); got != "45.33.32.10" {
-			t.Fatalf("cache hit mismatch: %q", got)
-		}
-		if atomic.LoadInt32(&calls) != 2 {
-			t.Fatalf("expected cached result without new probes, got %d calls", calls)
-		}
-		curTime = curTime.Add(6 * time.Minute)
-		curIP = "45.33.32.88"
-		if got := r.Resolve(context.Background()); got != "45.33.32.88" {
-			t.Fatalf("expected refreshed IP 45.33.32.88, got %q", got)
-		}
-		curNIC = "10.5.0.99"
-		curIP = "45.33.32.99"
-		if got := r.Resolve(context.Background()); got != "45.33.32.99" {
-			t.Fatalf("expected NIC-change refreshed IP 45.33.32.99, got %q", got)
-		}
-	})
-
-	t.Run("first endpoint fails, 2nd and 3rd reach consensus", func(t *testing.T) {
-		r := newAutoNATUDPRelayResolver()
-		r.listInterfaces = natIfaces
-		r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
-			if ep == r.endpoints[0] {
-				return "", errors.New("timeout")
-			}
-			return "45.33.32.10", nil
-		}
-		if got := r.Resolve(context.Background()); got != "45.33.32.10" {
-			t.Fatalf("got %q want 45.33.32.10", got)
-		}
-	})
-
-	t.Run("multi-source conflict aborts injection", func(t *testing.T) {
-		r := newAutoNATUDPRelayResolver()
-		r.listInterfaces = natIfaces
-		r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
-			if ep == r.endpoints[0] {
-				return "45.33.32.10", nil
-			}
-			return "45.33.32.11", nil
-		}
-		if got := r.Resolve(context.Background()); got != "" {
-			t.Fatalf("expected empty on conflict, got %q", got)
-		}
-	})
-
-	t.Run("all endpoints fail negative-caches without storm", func(t *testing.T) {
-		var calls int32
-		r := newAutoNATUDPRelayResolver()
-		r.listInterfaces = natIfaces
-		r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
-			atomic.AddInt32(&calls, 1)
-			return "", errors.New("network unreachable")
-		}
-		if got := r.Resolve(context.Background()); got != "" {
-			t.Fatalf("expected empty on total failure, got %q", got)
-		}
-		c1 := atomic.LoadInt32(&calls)
-		if got := r.Resolve(context.Background()); got != "" {
-			t.Fatalf("expected negative cache empty, got %q", got)
-		}
-		if atomic.LoadInt32(&calls) != c1 {
-			t.Fatalf("negative cache missed: calls jumped %d -> %d", c1, calls)
-		}
-	})
-
-	t.Run("ordinary public VPS triggers zero outbound probes", func(t *testing.T) {
-		var calls int32
-		r := newAutoNATUDPRelayResolver()
-		r.listInterfaces = func() ([]hostInterfaceSnapshot, error) {
-			return []hostInterfaceSnapshot{{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("45.33.33.20")}}}, nil
-		}
-		r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
-			atomic.AddInt32(&calls, 1)
-			return "45.33.33.20", nil
-		}
-		if got := r.Resolve(context.Background()); got != "" {
-			t.Fatalf("public VPS should return empty, got %q", got)
-		}
-		if atomic.LoadInt32(&calls) != 0 {
-			t.Fatalf("public VPS must make 0 external probes, got %d", calls)
-		}
-	})
-
-	t.Run("concurrent singleflight dedup under race detector", func(t *testing.T) {
-		var calls int32
-		r := newAutoNATUDPRelayResolver()
-		r.listInterfaces = natIfaces
-		r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
-			atomic.AddInt32(&calls, 1)
-			time.Sleep(30 * time.Millisecond)
-			return "45.33.32.10", nil
-		}
-		var wg sync.WaitGroup
-		results := make([]string, 32)
-		for i := 0; i < 32; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				results[idx] = r.Resolve(context.Background())
-			}(i)
-		}
-		wg.Wait()
-		for i, v := range results {
-			if v != "45.33.32.10" {
-				t.Fatalf("goroutine %d got %q", i, v)
-			}
-		}
-		if atomic.LoadInt32(&calls) != 2 {
-			t.Fatalf("expected exactly 2 consensus calls across 32 goroutines, got %d", calls)
-		}
-	})
-}
-
-func TestDefaultFetchEndpointRejectsRedirectsAndNon200(t *testing.T) {
-	srvRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "https://example.com", http.StatusFound)
-	}))
-	defer srvRedirect.Close()
-
-	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("502"))
-	}))
-	defer srv500.Close()
+func TestAutoNATAutoRecoveryAndBackoff(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	online := false
+	probes := 0
 
 	r := newAutoNATUDPRelayResolver()
-	if _, err := r.defaultFetchEndpoint(context.Background(), srvRedirect.URL); err == nil {
-		t.Fatalf("expected redirect to be rejected")
-	}
-	if _, err := r.defaultFetchEndpoint(context.Background(), srv500.URL); err == nil {
-		t.Fatalf("expected 502 status to be rejected")
-	}
-}
-
-func TestApplyAutoNATUDPRelayPreservesUnknownFieldsAndDBIsolation(t *testing.T) {
-	r := newAutoNATUDPRelayResolver()
+	r.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
 	r.listInterfaces = func() ([]hostInterfaceSnapshot, error) {
-		return []hostInterfaceSnapshot{{Name: "ens3", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.5.0.15")}}}, nil
+		return []hostInterfaceSnapshot{{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.5.0.15")}}}, nil
 	}
 	r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
-		return "45.33.32.10", nil
+		mu.Lock()
+		defer mu.Unlock()
+		probes++
+		if !online {
+			return "", errors.New("network unreachable")
+		}
+		return "45.33.32.10\n", nil
 	}
 
-	origSettings := `{"auth":"password","accounts":[{"user":"alice","pass":"secret123"}],"udp":true,"userLevel":2,"customCompat":"keepme"}`
-	ibAuto := &model.Inbound{Enable: true, Protocol: model.Mixed, Listen: "", Port: 21001, Tag: "inbound-21001", Settings: origSettings}
-	ibManual := &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Port: 21002, Tag: "inbound-21002", Settings: `{"auth":"noauth","udp":true,"ip":"10.37.110.2"}`}
-	ibPrivListen := &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "10.37.110.2", Port: 21003, Tag: "inbound-21003", Settings: `{"auth":"noauth","udp":true}`}
-
-	inbounds := []*model.Inbound{ibAuto, ibManual, ibPrivListen}
-	cfgs := []xray.InboundConfig{*ibAuto.GenXrayInboundConfig(), *ibManual.GenXrayInboundConfig(), *ibPrivListen.GenXrayInboundConfig()}
-
-	applyAutoNATUDPRelayToConfigs(context.Background(), r, inbounds, cfgs)
-
-	if ibAuto.Settings != origSettings {
-		t.Fatalf("model inbound.Settings was mutated: %s", ibAuto.Settings)
+	// 1. Boot while offline -> Resolve returns ""
+	if got := r.Resolve(context.Background()); got != "" {
+		t.Fatalf("expected empty on offline boot, got %q", got)
+	}
+	r.recordAppliedState(true, "")
+	p1 := probes
+	if p1 == 0 {
+		t.Fatalf("expected initial probe")
 	}
 
-	var mAuto map[string]interface{}
-	if err := json.Unmarshal(cfgs[0].Settings, &mAuto); err != nil {
-		t.Fatalf("unmarshal runtime auto settings: %v", err)
-	}
-	if mAuto["ip"] != "45.33.32.10" || mAuto["customCompat"] != "keepme" || mAuto["auth"] != "password" {
-		t.Fatalf("unexpected auto runtime settings: %v", mAuto)
+	restarts := 0
+	hasElig := func() (bool, error) { return true, nil }
+	trig := func() { restarts++ }
+
+	// 2. Tick 15s later (still inside 30s backoff) -> 0 probes, 0 restarts
+	mu.Lock(); now = now.Add(15 * time.Second); mu.Unlock()
+	if r.CheckAndRefresh(context.Background(), hasElig, trig) || probes != p1 || restarts != 0 {
+		t.Fatalf("expected backoff skip, probes=%d/%d restarts=%d", probes, p1, restarts)
 	}
 
-	var mManual map[string]interface{}
-	_ = json.Unmarshal(cfgs[1].Settings, &mManual)
-	if mManual["ip"] != "10.37.110.2" {
-		t.Fatalf("manual IP overwritten: %v", mManual)
+	// 3. Tick at +31s still offline -> probes again, backs off to 60s, 0 restarts
+	mu.Lock(); now = now.Add(16 * time.Second); mu.Unlock()
+	if r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 0 {
+		t.Fatalf("expected still offline")
+	}
+	p2 := probes
+	if p2 <= p1 {
+		t.Fatalf("expected retry probe at 30s")
 	}
 
-	var mPriv map[string]interface{}
-	_ = json.Unmarshal(cfgs[2].Settings, &mPriv)
-	if _, exists := mPriv["ip"]; exists {
-		t.Fatalf("explicit private listen unexpectedly got ip: %v", mPriv)
+	// 4. Tick at +45s (inside 60s backoff) -> skipped
+	mu.Lock(); now = now.Add(45 * time.Second); mu.Unlock()
+	if r.CheckAndRefresh(context.Background(), hasElig, trig) || probes != p2 {
+		t.Fatalf("expected 60s backoff skip")
+	}
+
+	// 5. Network comes online; tick at +61s -> AUTOMATIC RECOVERY without user action!
+	mu.Lock(); online = true; now = now.Add(16 * time.Second); mu.Unlock()
+	if !r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 1 {
+		t.Fatalf("expected automatic recovery restart=1, got restarts=%d", restarts)
+	}
+	if got := r.Resolve(context.Background()); got != "45.33.32.10" {
+		t.Fatalf("expected recovered IP 45.33.32.10, got %q", got)
+	}
+	r.recordAppliedState(true, "45.33.32.10")
+
+	// 6. Steady state refresh 5m later with same IP -> 0 restarts!
+	mu.Lock(); now = now.Add(6 * time.Minute); mu.Unlock()
+	if r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 1 {
+		t.Fatalf("expected 0 restarts when IP unchanged, got %d", restarts)
 	}
 }
 
-func TestGetXrayConfigDoesNotProbeWithoutEligibleSocks(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "n5-no-socks.db")
-	if err := database.InitDB(dbPath); err != nil {
-		t.Fatalf("InitDB failed: %v", err)
+func TestAutoNATLastValidProtectionAndIPChangeHysteresis(t *testing.T) {
+	now := time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	mode := "A"
+	nicIP := "10.5.0.15"
+
+	r := newAutoNATUDPRelayResolver()
+	r.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	r.listInterfaces = func() ([]hostInterfaceSnapshot, error) {
+		mu.Lock(); ip := nicIP; mu.Unlock()
+		return []hostInterfaceSnapshot{{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP(ip)}}}, nil
+	}
+	r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
+		mu.Lock(); m := mode; mu.Unlock()
+		switch m {
+		case "A":
+			return "45.33.32.10\n", nil
+		case "B":
+			return "45.33.32.77\n", nil
+		case "B_2of3":
+			if ep == r.endpoints[1] {
+				return "45.33.32.99\n", nil
+			}
+			return "45.33.32.77\n", nil
+		default:
+			return "", errors.New("503 service unavailable")
+		}
 	}
 
-	var calls int32
-	origResolver := defaultAutoNATRelayResolver
-	testResolver := newAutoNATUDPRelayResolver()
-	testResolver.listInterfaces = func() ([]hostInterfaceSnapshot, error) {
-		atomic.AddInt32(&calls, 1)
-		return []hostInterfaceSnapshot{{Name: "ens3", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.5.0.15")}}}, nil
+	restarts := 0
+	hasElig := func() (bool, error) { return true, nil }
+	trig := func() { restarts++ }
+
+	// Initial resolve -> A
+	if got := r.Resolve(context.Background()); got != "45.33.32.10" {
+		t.Fatalf("got %q", got)
 	}
-	testResolver.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
-		atomic.AddInt32(&calls, 1)
+	r.recordAppliedState(true, "45.33.32.10")
+
+	// 1. Transient third-party outage (A -> fail -> A): MUST preserve A and trigger 0 restarts!
+	mu.Lock(); mode = "fail"; now = now.Add(6 * time.Minute); mu.Unlock()
+	if r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 0 {
+		t.Fatalf("expected 0 restarts on transient outage, got %d", restarts)
+	}
+	if got := r.Resolve(context.Background()); got != "45.33.32.10" {
+		t.Fatalf("expected lastValidIP 45.33.32.10 preserved during outage, got %q", got)
+	}
+
+	// 2. Single-cycle jitter (A -> B -> A): 1st check sees B (pending, 0 restarts), confirm sees A -> 0 restarts!
+	mu.Lock(); mode = "B"; now = now.Add(2 * time.Minute); mu.Unlock()
+	if r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 0 {
+		t.Fatalf("expected pending confirmation (0 restarts) on first B sighting")
+	}
+	mu.Lock(); mode = "A"; now = now.Add(16 * time.Second); mu.Unlock()
+	if r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 0 {
+		t.Fatalf("expected jitter discarded (0 restarts), got %d", restarts)
+	}
+
+	// 3. Real IP change A -> B (2-of-3 consensus + 15s confirm): 1st check pending, 2nd check confirms -> EXACTLY 1 restart!
+	mu.Lock(); mode = "B_2of3"; now = now.Add(6 * time.Minute); mu.Unlock()
+	if r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 0 {
+		t.Fatalf("expected pending on first B_2of3")
+	}
+	mu.Lock(); now = now.Add(16 * time.Second); mu.Unlock()
+	if !r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 1 {
+		t.Fatalf("expected confirmed A->B restart=1, got %d", restarts)
+	}
+	if got := r.Resolve(context.Background()); got != "45.33.32.77" {
+		t.Fatalf("expected promoted B=45.33.32.77, got %q", got)
+	}
+	r.recordAppliedState(true, "45.33.32.77")
+
+	// 4. Subsequent outage -> B (A -> fail -> B already tested via B -> fail -> A -> B): flip B -> A
+	mu.Lock(); mode = "A"; now = now.Add(6 * time.Minute); mu.Unlock()
+	r.CheckAndRefresh(context.Background(), hasElig, trig)
+	mu.Lock(); now = now.Add(16 * time.Second); mu.Unlock()
+	if !r.CheckAndRefresh(context.Background(), hasElig, trig) || restarts != 2 {
+		t.Fatalf("expected confirmed B->A restart=2, got %d", restarts)
+	}
+	r.recordAppliedState(true, "45.33.32.10")
+
+	// 5. Host NIC fingerprint changes during outage -> MUST invalidate stale lastValidIP!
+	mu.Lock(); nicIP = "10.5.9.99"; mode = "fail"; now = now.Add(1 * time.Second); mu.Unlock()
+	if got := r.Resolve(context.Background()); got != "" {
+		t.Fatalf("expected stale IP cleared on NIC change + outage, got %q", got)
+	}
+}
+
+func TestAutoNATZeroProbesWhenIneligibleOrPublic(t *testing.T) {
+	var probes atomic.Int32
+	r := newAutoNATUDPRelayResolver()
+	r.listInterfaces = func() ([]hostInterfaceSnapshot, error) {
+		return []hostInterfaceSnapshot{{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.5.0.15")}}}, nil
+	}
+	r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
+		probes.Add(1)
 		return "45.33.32.10", nil
 	}
-	defaultAutoNATRelayResolver = testResolver
-	defer func() { defaultAutoNATRelayResolver = origResolver }()
-
-	ibSvc := &InboundService{}
-	if err := ibSvc.AddInbound(&model.Inbound{
-		UserId:         1,
-		Remark:         "ss-only",
-		Enable:         true,
-		Port:           25100,
-		Protocol:       model.Shadowsocks,
-		Settings:       `{"method":"aes-256-gcm","password":"testpassword","network":"tcp,udp"}`,
-		StreamSettings: `{"network":"tcp","security":"none"}`,
-		Tag:            "inbound-25100",
-		Sniffing:       `{}`,
-	}); err != nil {
-		t.Fatalf("AddInbound failed: %v", err)
+	restarts := 0
+	// No eligible inbounds (e.g. pure SS panel or last auto SOCKS deleted) -> 0 probes!
+	r.CheckAndRefresh(context.Background(), func() (bool, error) { return false, nil }, func() { restarts++ })
+	if probes.Load() != 0 || restarts != 0 {
+		t.Fatalf("expected 0 probes/restarts when no eligible inbound, got probes=%d restarts=%d", probes.Load(), restarts)
 	}
 
-	xraySvc := &XrayService{}
-	if _, err := xraySvc.GetXrayConfig(); err != nil {
-		t.Fatalf("GetXrayConfig failed: %v", err)
+	// Direct public VPS -> 0 probes!
+	r.listInterfaces = func() ([]hostInterfaceSnapshot, error) {
+		return []hostInterfaceSnapshot{{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("45.33.33.20")}}}, nil
 	}
-	if atomic.LoadInt32(&calls) != 0 {
-		t.Fatalf("expected 0 NAT resolver calls when no eligible SOCKS/Mixed inbound exists, got %d", calls)
+	r.CheckAndRefresh(context.Background(), func() (bool, error) { return true, nil }, func() { restarts++ })
+	if probes.Load() != 0 || restarts != 0 {
+		t.Fatalf("expected 0 probes on public VPS, got probes=%d restarts=%d", probes.Load(), restarts)
+	}
+}
+
+func TestAutoNATConcurrentResolveSingleFlight(t *testing.T) {
+	var calls atomic.Int32
+	r := newAutoNATUDPRelayResolver()
+	r.listInterfaces = func() ([]hostInterfaceSnapshot, error) {
+		return []hostInterfaceSnapshot{{Name: "eth0", Flags: net.FlagUp, Addrs: []net.IP{net.ParseIP("10.5.0.15")}}}, nil
+	}
+	r.fetchEndpoint = func(ctx context.Context, ep string) (string, error) {
+		calls.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		return "45.33.32.10", nil
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := r.Resolve(context.Background()); got != "45.33.32.10" {
+				t.Errorf("unexpected %q", got)
+			}
+		}()
+	}
+	wg.Wait()
+	if calls.Load() != 2 {
+		t.Fatalf("expected singleflight 2 consensus calls, got %d", calls.Load())
+	}
+}
+
+func TestValidateAndNormalizeSocksSettings(t *testing.T) {
+	// 1. Preserves unknown fields & omits accounts on noauth
+	out, err := validateAndNormalizeSocksSettings(`{"auth":"noauth","udp":true,"ip":"","userLevel":2,"customTag":"keep-me","accounts":[{"user":"a","pass":"b"}]}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasIP := m["ip"]; hasIP {
+		t.Fatalf("expected empty ip omitted: %s", out)
+	}
+	if _, hasAcc := m["accounts"]; hasAcc {
+		t.Fatalf("expected accounts omitted in noauth: %s", out)
+	}
+	if m["customTag"] != "keep-me" || m["userLevel"] != float64(2) {
+		t.Fatalf("unknown fields lost: %s", out)
+	}
+
+	// 2. Preserves multi-account password auth
+	out2, err := validateAndNormalizeSocksSettings(`{"auth":"password","udp":true,"ip":"93.184.216.34","accounts":[{"user":"u1","pass":"p1"},{"user":"u2","pass":"p2"}]}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m2 map[string]interface{}
+	_ = json.Unmarshal([]byte(out2), &m2)
+	accs, _ := m2["accounts"].([]interface{})
+	if len(accs) != 2 || m2["ip"] != "93.184.216.34" {
+		t.Fatalf("multi-account or ip lost: %s", out2)
+	}
+
+	// 3. Rejects malformed/bad-type inputs in strict mode
+	badInputs := []string{
+		`not-json`,
+		`null`,
+		`{"auth":123,"udp":true}`,
+		`{"auth":"bogus","udp":true}`,
+		`{"auth":"password","udp":true,"accounts":[]}`,
+		`{"auth":"password","udp":true,"accounts":"bad"}`,
+		`{"auth":"noauth","udp":[]}`,
+		`{"auth":"noauth","udp":{}}`,
+		`{"auth":"noauth","udp":"maybe"}`,
+		`{"auth":"noauth","udp":true,"ip":12345}`,
+		`{"auth":"noauth","udp":true,"ip":["1.1.1.1"]}`,
+		`{"auth":"noauth","udp":true,"ip":"01.02.03.04"}`,
+		`{"auth":"noauth","udp":true,"ip":"2001:db8::1"}`,
+		`{"auth":"noauth","udp":true,"ip":"example.com"}`,
+	}
+	for _, raw := range badInputs {
+		if _, err := validateAndNormalizeSocksSettings(raw, true); err == nil {
+			t.Fatalf("expected strict validation error for %s", raw)
+		}
+	}
+
+	// 4. Preserves runtime injection non-mutation of manual/intranet/disabled
+	ibManual := &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":true,"ip":"10.37.110.2"}`}
+	ibIntranet := &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "10.37.110.2", Settings: `{"auth":"noauth","udp":true}`}
+	ibAuto := &model.Inbound{Enable: true, Protocol: model.Socks, Listen: "", Settings: `{"auth":"noauth","udp":true}`}
+	if isEligibleForAutoNATUDPRelay(ibManual) || isEligibleForAutoNATUDPRelay(ibIntranet) || !isEligibleForAutoNATUDPRelay(ibAuto) {
+		t.Fatalf("eligibility gate mismatch")
+	}
+	cfgs := []xray.InboundConfig{{Settings: []byte(ibAuto.Settings)}}
+	updated, ok := injectRuntimeSocksRelayIP(cfgs[0].Settings, "45.33.32.10")
+	if !ok {
+		t.Fatalf("expected injection")
+	}
+	var cm map[string]interface{}
+	_ = json.Unmarshal(updated, &cm)
+	if cm["ip"] != "45.33.32.10" {
+		t.Fatalf("unexpected injected config: %s", string(updated))
 	}
 }

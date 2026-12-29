@@ -194,21 +194,28 @@ func cleanupLegacySocksSettings() error {
 		if settings == "" {
 			continue
 		}
+		var raw map[string]interface{}
+		if err := json.Unmarshal([]byte(settings), &raw); err != nil || raw == nil {
+			continue
+		}
 		var socks socksInboundSettings
 		if err := json.Unmarshal([]byte(settings), &socks); err != nil {
 			continue
 		}
-		socks.Auth = normalizeAuth(socks.Auth, len(socks.Accounts) > 0)
+		auth := normalizeAuth(socks.Auth, len(socks.Accounts) > 0)
 		udp := normalizeUDP(socks.Udp)
-		socks.Udp = udp
-		socks.IP = strings.TrimSpace(socks.IP)
-		if !udp {
-			socks.IP = ""
+		ip := strings.TrimSpace(socks.IP)
+		raw["auth"] = auth
+		raw["udp"] = udp
+		if !udp || ip == "" {
+			delete(raw, "ip")
+		} else {
+			raw["ip"] = ip
 		}
-		if socks.Auth != "password" {
-			socks.Accounts = nil
+		if auth != "password" {
+			delete(raw, "accounts")
 		}
-		data, err := json.Marshal(socks)
+		data, err := json.Marshal(raw)
 		if err != nil {
 			return err
 		}

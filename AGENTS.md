@@ -2,7 +2,7 @@
 
 ## 1. Project Identity & Current Baseline
 - **Project**: `N6-UI` (`https://github.com/torr9522/n6-ui`)
-- **Current Formal Release**: `v0.1.4` (Go module: `github.com/torr9522/n6-ui`, Go `1.26.0`, Node `18+` for UI model tests)
+- **Current Formal Release**: `v0.1.5` (Go module: `github.com/torr9522/n6-ui`, Go `1.26.0`, Node `18+` for UI model tests)
 - **Canonical Permanent Install Command**:
   ```bash
   bash <(curl -Ls https://raw.githubusercontent.com/torr9522/n6-ui/main/install.sh)

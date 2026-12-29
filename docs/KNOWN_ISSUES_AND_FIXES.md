@@ -36,5 +36,8 @@
 
 | 30 | 1:1 NAT 云服务器（网卡仅私网 IPv4）下 SOCKS5/Mixed 默认留空 UDP Relay 返回私网 `BND.ADDR` 导致严格 RFC 1928 / Xray / sing-box / Mihomo 客户端 UDP 失败 | 仅在运行时配置生成阶段（不写库、不改 UI、不改 Xray 核心）对 `enable && (socks/mixed) && wildcard listen && udp=true && ip=""` 节点执行网卡分类；存在公网网卡时零探测保持原生行为；纯私网网卡下复用 `install.sh` 三个 HTTPS 端点做 IPv4-only + TLS 1.2+ + 2 源共识探测、进程级缓存（5m/2m + 网卡指纹自动失效）与 singleflight 去重，失败时有界 4s 降级回原生行为 | `web/service/socks_nat_relay.go`, `web/service/xray.go`, `web/service/inbound.go`, `web/service/socks_nat_relay_test.go` |
 
+| 31 | 1:1 NAT 开机离线/DNS 故障后无自动恢复、第三方瞬断误丢最近有效 IP、公网 IP 无人值守变更未自动切换及冷启动阻塞面板 HTTP | 新增 `web/job/socks_nat_relay_job.go` 统一低频上下文可取消监控、`lastValidIP` 保护、双次 15s 确认防抖、`30s→5m` 退避与 30m 日志去重；`web/web.go` 提前启动 `httpServer` 并将同步冷探测收口至 `1.5s/2.0s` | `web/service/socks_nat_relay.go`, `web/job/socks_nat_relay_job.go`, `web/web.go`, `web/service/socks_nat_relay_test.go` |
+| 32 | `database/db.go` 与 `web/service/inbound.go` 结构体规范化丢失 SOCKS/Mixed 未知扩展字段并写出 `accounts: null` 且对非法类型放行 | 双仓库统一使用 `map[string]interface{}` + `validateAndNormalizeSocksSettings`，严格校验 `auth`/`accounts`/`udp`/`ip` 规范 IPv4，保留未知字段与多账号，无认证省略 `accounts` | `database/db.go`, `web/service/inbound.go`, `web/service/socks_nat_relay.go`, `web/service/socks_nat_relay_test.go` |
+
 ## 未确认的外部线路观察（如实记录）
 - 历史上曾观察到“客户端 → 外部 IX 转发 → 海外落地”链路偶发分钟级中断后自动恢复的现象。经过长稳测试与协议隔离排查，**目前没有证据表明该外部现象由本面板配置或单一协议必然导致，也不能宣称本面板更新已彻底消除外部转发链路波动**。

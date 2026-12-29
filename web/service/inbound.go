@@ -10,7 +10,6 @@ import (
 	ssservice "github.com/torr9522/n6-ui/web/service/shadowsocks"
 	"github.com/torr9522/n6-ui/xray"
 	"gorm.io/gorm"
-	"net"
 	"strings"
 	"time"
 )
@@ -104,32 +103,11 @@ func (s *InboundService) normalizeProtocolSettings(inbound *model.Inbound) {
 		}
 		inbound.Settings = string(data)
 	case model.Socks, model.Mixed:
-		var raw map[string]interface{}
-		if err := json.Unmarshal([]byte(settings), &raw); err != nil {
-			return
-		}
-		var socks socksInboundSettings
-		if err := json.Unmarshal([]byte(settings), &socks); err != nil {
-			return
-		}
-		socks.Auth = normalizeSocksAuth(socks.Auth, len(socks.Accounts) > 0)
-		udp := normalizeSocksUDPValue(socks.Udp)
-		ip := strings.TrimSpace(socks.IP)
-		raw["auth"] = socks.Auth
-		raw["udp"] = udp
-		if !udp || ip == "" {
-			delete(raw, "ip")
-		} else {
-			raw["ip"] = ip
-		}
-		if socks.Auth != "password" {
-			delete(raw, "accounts")
-		}
-		data, err := json.Marshal(raw)
+		normalized, err := validateAndNormalizeSocksSettings(settings, false)
 		if err != nil {
 			return
 		}
-		inbound.Settings = string(data)
+		inbound.Settings = normalized
 	default:
 		return
 	}
@@ -137,23 +115,8 @@ func (s *InboundService) normalizeProtocolSettings(inbound *model.Inbound) {
 
 func (s *InboundService) validateProtocolSettings(inbound *model.Inbound) error {
 	if inbound.Protocol == model.Socks || inbound.Protocol == model.Mixed {
-		settings := strings.TrimSpace(inbound.Settings)
-		if settings == "" {
-			return nil
-		}
-		var socks socksInboundSettings
-		if err := json.Unmarshal([]byte(settings), &socks); err != nil {
-			return nil
-		}
-		udp := normalizeSocksUDPValue(socks.Udp)
-		relayIP := strings.TrimSpace(socks.IP)
-		if udp && relayIP != "" {
-			parsedIP := net.ParseIP(relayIP)
-			if parsedIP == nil || parsedIP.To4() == nil {
-				return common.NewError("UDP Relay IP 必须是合法 IPv4 地址")
-			}
-		}
-		return nil
+		_, err := validateAndNormalizeSocksSettings(inbound.Settings, true)
+		return err
 	}
 	if inbound.Protocol != model.Shadowsocks {
 		return nil

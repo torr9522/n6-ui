@@ -54,3 +54,12 @@ echo "a73db60b5ba3a52629368f1f25f16717381901dc2a376a048bb736a79ed63714  bin/xray
 - **数据库纯净性**：自动模式下数据库不持久化自动探测到的公网 IPv4，保证单文件 `x-ui.db` 跨服务器迁移无残留旧 IP；历史遗留显式 `settings.ip="127.0.0.1"` 默认保留不静默篡改，需用户手动清空恢复自动模式。
 - **优先级**：显式手动 `UDP Relay IP` > 显式非通配 `listen`（保护 CN2/IPS 内网组网与 `127.0.0.1`）> 本机存在全局公网 IPv4 网卡（零外部探测，沿用 Xray 原生行为）> 纯私网网卡 1:1 NAT 自动探测（复用 `install.sh` 三个 HTTPS IPv4 端点、严格 2 源一致校验、4s 有界超时、5m 正缓存 / 2m 负缓存 + 网卡指纹变更失效）。
 - **已知边界**：PAT 外部端口与内部监听端口不一致、多出口或入口 IP 与出口 IP 不同的服务器、以及可上网 NAT 主机上的纯内网通配节点仍需显式指定 `listen` 或 `UDP Relay IP`。
+
+## SOCKS5 / Mixed 1:1 NAT UDP Relay 自动适配规范（正式版）
+- **核心模块**：`web/service/socks_nat_relay.go`、`web/job/socks_nat_relay_job.go`、`web/service/xray.go`、`web/web.go`、`web/service/inbound.go`、`database/db.go`。
+- **优先级**：1) 手动 `UDP Relay IP`（最高，含公网/内网/CGNAT/回环）> 2) 显式非通配 `listen`（保护 CN2/IPS 内网组网与 `127.0.0.1`）> 3) 本机存在非虚拟全局公网 IPv4 网卡（0 次外部探测，原生 Xray）> 4) 纯私网网卡 1:1 NAT 自动探测（仅在运行时注入 `bin/config.json`，不写库）。
+- **恢复与防抖策略**：同步冷探测上限 `1.5s`/端点、`2.0s` 总预算，且 `httpServer.Serve` 先于 `startTask()` 启动；离线/失败后按 `30s -> 60s -> 120s -> 300s` 退避自动恢复并做 30 分钟日志去重；稳态每 5 分钟复核，遇第三方瞬断且网卡指纹未变时保留 `lastValidIP` 不中断在用 UDP；公网 IP 变更需间隔 15 秒连续两次 2 源共识确认后才执行一次重载（最坏约 `5m15s`），并重读最新 DB 防止覆盖用户并发修改。
+- **旧库兼容与遗留 `127.0.0.1`**：保持单文件 `x-ui.db`（`journal_mode=delete`）与未知 JSON 扩展字段/多账号保留；历史库中已显式写入 `settings.ip="127.0.0.1"` 的节点默认保守保留，如需切回自动模式请在面板编辑清空 `UDP Relay IP` 并保存。
+- **TLS 证书迁移规范**：数据库中仅保存证书路径（`webCertFile`/`webKeyFile` 及 `stream_settings.tlsSettings.certificates`），不包含私钥正文；跨机或原机迁移带证书面板时，除使用 SQLite `.backup` 备份 `x-ui.db` 外，必须完整保留实际引用的证书目录、软链接目标、私钥 `0600` 权限、`/etc/x-ui/share_addresses.json` 以及 ACME 续签/重载脚本。
+- **Debian 11 构建说明**：Debian 11 系统 glibc 为 2.31，若预编译二进制在更高 glibc 环境构建，应在 Debian 11 容器或本机使用独立 Go 1.26.0 工具链（不覆盖系统 Go）按正式 Tag 源码编译。
+- **已知边界限制**：PAT 外部映射端口 != 内部监听端口、纯私网非对称多出口（入口 IP != 出口 IP）、以及可上网 NAT 主机上仅供内网使用的通配节点仍需手动填写 `listen` 或 `UDP Relay IP`。

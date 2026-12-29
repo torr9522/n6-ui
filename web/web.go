@@ -313,6 +313,9 @@ func (s *Server) startTask() {
 
 	// 每 30 秒检查一次 inbound 流量超出和到期的情况
 	s.cron.AddJob("@every 30s", job.NewCheckInboundJob())
+
+	// 每 15 秒按自适应退避检查 1:1 NAT 环境下 SOCKS5/Mixed 自动公网 UDP Relay 恢复与变更
+	s.cron.AddJob("@every 15s", job.NewSocksNATRelayJob(s.ctx))
 }
 
 func (s *Server) Start() (err error) {
@@ -374,8 +377,6 @@ func (s *Server) Start() (err error) {
 	}
 	s.listener = listener
 
-	s.startTask()
-
 	s.httpServer = &http.Server{
 		Handler: engine,
 	}
@@ -383,6 +384,8 @@ func (s *Server) Start() (err error) {
 	go func() {
 		s.httpServer.Serve(listener)
 	}()
+
+	s.startTask()
 
 	return nil
 }

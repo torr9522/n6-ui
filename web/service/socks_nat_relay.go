@@ -15,16 +15,25 @@ import (
 
 	"github.com/torr9522/n6-ui/database/model"
 	"github.com/torr9522/n6-ui/logger"
+	"github.com/torr9522/n6-ui/util/common"
 	"github.com/torr9522/n6-ui/xray"
 )
 
 const (
 	defaultAutoNATPublicIPCacheTTL      = 5 * time.Minute
-	defaultAutoNATPublicIPNegativeTTL   = 2 * time.Minute
-	defaultAutoNATPerEndpointTimeout    = 2500 * time.Millisecond
-	defaultAutoNATTotalResolutionBudget = 4 * time.Second
+	defaultAutoNATConfirmDelay          = 15 * time.Second
+	defaultAutoNATPerEndpointTimeout    = 1500 * time.Millisecond
+	defaultAutoNATTotalResolutionBudget = 2000 * time.Millisecond
 	defaultAutoNATMaxResponseBytes      = 128
+	defaultAutoNATWarnDedupeInterval    = 30 * time.Minute
 )
+
+var defaultAutoNATFailureBackoffs = []time.Duration{
+	30 * time.Second,
+	60 * time.Second,
+	120 * time.Second,
+	300 * time.Second,
+}
 
 var defaultAutoNATPublicIPEndpoints = []string{
 	"https://api64.ipify.org",
@@ -111,17 +120,32 @@ type autoNATRelayCacheEntry struct {
 }
 
 type autoNATRelayInFlight struct {
-	done chan struct{}
-	ip   string
+	done   chan struct{}
+	ip     string
+	reason string
 }
 
 type autoNATUDPRelayResolver struct {
-	mu                 sync.Mutex
-	cache              autoNATRelayCacheEntry
-	inFlight           *autoNATRelayInFlight
+	mu                   sync.Mutex
+	cache                autoNATRelayCacheEntry
+	lastValidIP          string
+	lastValidFingerprint string
+	appliedIP            string
+	appliedEligible      bool
+	pendingIP            string
+	pendingFingerprint   string
+	consecutiveFailures  int
+	nextCheckAt          time.Time
+	lastCheckedFP        string
+	lastWarnReason       string
+	lastWarnAt           time.Time
+	inFlight             *autoNATRelayInFlight
+
 	endpoints          []string
 	positiveTTL        time.Duration
-	negativeTTL        time.Duration
+	confirmDelay       time.Duration
+	failureBackoffs    []time.Duration
+	warnDedupeInterval time.Duration
 	perEndpointTimeout time.Duration
 	totalBudget        time.Duration
 	now                func() time.Time
@@ -133,7 +157,9 @@ func newAutoNATUDPRelayResolver() *autoNATUDPRelayResolver {
 	r := &autoNATUDPRelayResolver{
 		endpoints:          append([]string(nil), defaultAutoNATPublicIPEndpoints...),
 		positiveTTL:        defaultAutoNATPublicIPCacheTTL,
-		negativeTTL:        defaultAutoNATPublicIPNegativeTTL,
+		confirmDelay:       defaultAutoNATConfirmDelay,
+		failureBackoffs:    append([]time.Duration(nil), defaultAutoNATFailureBackoffs...),
+		warnDedupeInterval: defaultAutoNATWarnDedupeInterval,
 		perEndpointTimeout: defaultAutoNATPerEndpointTimeout,
 		totalBudget:        defaultAutoNATTotalResolutionBudget,
 		now:                time.Now,
@@ -223,6 +249,19 @@ func isPrivateOrCGNATIPv4(ip net.IP) bool {
 	return false
 }
 
+// isCanonicalIPv4 matches frontend isValidIPv4 strictly (no IPv6, no leading zeros, no spaces/CIDR).
+func isCanonicalIPv4(raw string) bool {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return false
+	}
+	parsed := net.ParseIP(raw)
+	if parsed == nil {
+		return false
+	}
+	ip4 := parsed.To4()
+	return ip4 != nil && ip4.String() == raw
+}
+
 // parseGlobalPublicIPv4 strictly validates a canonical public unicast IPv4 address.
 func parseGlobalPublicIPv4(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
@@ -232,14 +271,10 @@ func parseGlobalPublicIPv4(raw string) (string, bool) {
 	if strings.ContainsAny(trimmed, " \t\r\n<>/:;\"'\\") {
 		return "", false
 	}
-	parsed := net.ParseIP(trimmed)
-	if parsed == nil {
+	if !isCanonicalIPv4(trimmed) {
 		return "", false
 	}
-	ip4 := parsed.To4()
-	if ip4 == nil || ip4.String() != trimmed {
-		return "", false
-	}
+	ip4 := net.ParseIP(trimmed).To4()
 	if !isGlobalPublicIPv4(ip4) {
 		return "", false
 	}
@@ -311,6 +346,148 @@ func isEligibleForAutoNATUDPRelay(inbound *model.Inbound) bool {
 		return false
 	}
 	return true
+}
+
+// validateAndNormalizeSocksSettings provides identical strict validation & unknown-field-preserving
+// normalization for SOCKS5 and Mixed inbounds across both N5 and N6.
+func validateAndNormalizeSocksSettings(rawSettings string, strict bool) (string, error) {
+	trimmed := strings.TrimSpace(rawSettings)
+	if trimmed == "" {
+		return rawSettings, nil
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
+		if strict {
+			return "", common.NewError("SOCKS/Mixed 配置 JSON 格式无效")
+		}
+		return rawSettings, nil
+	}
+	if raw == nil {
+		if strict {
+			return "", common.NewError("SOCKS/Mixed 配置不能为空")
+		}
+		return rawSettings, nil
+	}
+
+	// 1. Validate & normalize udp
+	udp := true
+	if rawUDP, exists := raw["udp"]; exists && rawUDP != nil {
+		switch v := rawUDP.(type) {
+		case bool:
+			udp = v
+		case string:
+			switch strings.TrimSpace(strings.ToLower(v)) {
+			case "1", "true", "yes", "on":
+				udp = true
+			case "0", "false", "no", "off", "":
+				udp = false
+			default:
+				if strict {
+					return "", common.NewError("SOCKS/Mixed udp 参数无效")
+				}
+				udp = true
+			}
+		case float64:
+			udp = v != 0
+		default:
+			if strict {
+				return "", common.NewError("SOCKS/Mixed udp 参数类型无效")
+			}
+			udp = true
+		}
+	}
+
+	// 2. Validate & normalize accounts
+	validAccountCount := 0
+	if rawAccounts, exists := raw["accounts"]; exists && rawAccounts != nil {
+		arr, ok := rawAccounts.([]interface{})
+		if !ok {
+			if strict {
+				return "", common.NewError("SOCKS/Mixed accounts 必须是数组")
+			}
+		} else {
+			for _, item := range arr {
+				obj, ok := item.(map[string]interface{})
+				if !ok {
+					if strict {
+						return "", common.NewError("SOCKS/Mixed 账号项格式无效")
+					}
+					continue
+				}
+				uRaw, hasU := obj["user"]
+				pRaw, hasP := obj["pass"]
+				u, uOK := uRaw.(string)
+				p, pOK := pRaw.(string)
+				if strict && ((hasU && uRaw != nil && !uOK) || (hasP && pRaw != nil && !pOK)) {
+					return "", common.NewError("SOCKS/Mixed 用户名和密码必须是字符串")
+				}
+				if strings.TrimSpace(u) != "" && strings.TrimSpace(p) != "" {
+					validAccountCount++
+				}
+			}
+		}
+	}
+
+	// 3. Validate & normalize auth
+	authStr := ""
+	if rawAuth, exists := raw["auth"]; exists && rawAuth != nil {
+		s, ok := rawAuth.(string)
+		if !ok {
+			if strict {
+				return "", common.NewError("SOCKS/Mixed auth 参数类型无效")
+			}
+		} else {
+			authStr = strings.TrimSpace(strings.ToLower(s))
+			if strict && authStr != "" && authStr != "password" && authStr != "noauth" {
+				return "", common.NewError("SOCKS/Mixed auth 仅支持 noauth 或 password")
+			}
+		}
+	}
+	auth := normalizeSocksAuth(authStr, validAccountCount > 0)
+	if strict && auth == "password" && validAccountCount == 0 {
+		return "", common.NewError("SOCKS/Mixed 密码认证模式下至少需要一个有效账号")
+	}
+
+	// 4. Validate & normalize ip (UDP Relay IP)
+	ipStr := ""
+	if rawIP, exists := raw["ip"]; exists && rawIP != nil {
+		s, ok := rawIP.(string)
+		if !ok {
+			if strict {
+				return "", common.NewError("UDP Relay IP 必须是字符串")
+			}
+		} else {
+			ipStr = strings.TrimSpace(s)
+		}
+	}
+	if udp && ipStr != "" {
+		if !isCanonicalIPv4(ipStr) {
+			if strict {
+				return "", common.NewError("UDP Relay IP 必须是合法 IPv4 地址")
+			}
+		}
+	}
+
+	// 5. Write back canonicalized fields while preserving ALL unknown valid JSON fields
+	raw["auth"] = auth
+	raw["udp"] = udp
+	if !udp || ipStr == "" {
+		delete(raw, "ip")
+	} else {
+		raw["ip"] = ipStr
+	}
+	if auth != "password" {
+		delete(raw, "accounts")
+	}
+
+	data, err := json.Marshal(raw)
+	if err != nil {
+		if strict {
+			return "", err
+		}
+		return rawSettings, nil
+	}
+	return string(data), nil
 }
 
 func (r *autoNATUDPRelayResolver) defaultFetchEndpoint(ctx context.Context, endpoint string) (string, error) {
@@ -406,41 +583,97 @@ func (r *autoNATUDPRelayResolver) probePublicIPv4(ctx context.Context) (string, 
 			valid = append(valid, res.ip)
 		}
 	}
-
-	if len(valid) >= 2 {
-		if valid[0] == valid[1] {
-			return valid[0], "consensus"
-		}
-		return "", "conflicting public IPv4 responses across endpoints (multi-egress or unstable exit)"
+	if len(valid) >= 2 && valid[0] == valid[1] {
+		return valid[0], "consensus-2"
 	}
 
+	// Tie-break or recover with remaining endpoints
 	for i := initialCount; i < len(r.endpoints); i++ {
 		if budgetCtx.Err() != nil {
 			break
 		}
 		res := runOne(r.endpoints[i])
 		if res.err == nil && res.ip != "" {
-			if len(valid) == 1 {
-				if valid[0] == res.ip {
-					return res.ip, "consensus-fallback"
-				}
-				return "", "conflicting public IPv4 responses across endpoints (multi-egress or unstable exit)"
-			}
 			valid = append(valid, res.ip)
-			if i+1 >= len(r.endpoints) {
-				return res.ip, "single-endpoint-fallback"
+			counts := make(map[string]int, len(valid))
+			for _, candidate := range valid {
+				counts[candidate]++
+				if counts[candidate] >= 2 {
+					return candidate, "consensus-2-of-3"
+				}
 			}
 		}
 	}
 
+	if len(valid) >= 2 {
+		return "", fmt.Sprintf("conflicting public IPv4 responses (%s)", strings.Join(valid, ", "))
+	}
+	if len(valid) == 1 && len(r.endpoints) == 1 {
+		return valid[0], "single-endpoint"
+	}
 	if len(valid) == 1 {
-		return valid[0], "single-endpoint-fallback"
+		return "", "insufficient consensus (only 1 endpoint succeeded)"
 	}
 	return "", "all public IPv4 endpoints failed"
 }
 
+func (r *autoNATUDPRelayResolver) currentFailureBackoffLocked() time.Duration {
+	if len(r.failureBackoffs) == 0 {
+		return 30 * time.Second
+	}
+	idx := r.consecutiveFailures - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(r.failureBackoffs) {
+		idx = len(r.failureBackoffs) - 1
+	}
+	return r.failureBackoffs[idx]
+}
+
+func (r *autoNATUDPRelayResolver) maybeLogFailureLocked(now time.Time, reason string, preservedIP string) {
+	if reason == r.lastWarnReason && !r.lastWarnAt.IsZero() && now.Sub(r.lastWarnAt) < r.warnDedupeInterval {
+		return
+	}
+	r.lastWarnReason = reason
+	r.lastWarnAt = now
+	if preservedIP != "" {
+		logger.Warningf("auto NAT SOCKS UDP relay: public IPv4 refresh failed (%s); preserving last valid public IPv4 %s", reason, preservedIP)
+	} else {
+		logger.Warningf("auto NAT SOCKS UDP relay: skipped automatic public IPv4 injection (%s); keeping native Xray behavior", reason)
+	}
+}
+
+func (r *autoNATUDPRelayResolver) runSingleFlightProbe(ctx context.Context) (string, string) {
+	r.mu.Lock()
+	if r.inFlight != nil {
+		flight := r.inFlight
+		r.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.ip, flight.reason
+		case <-ctx.Done():
+			return "", "context canceled"
+		}
+	}
+	flight := &autoNATRelayInFlight{done: make(chan struct{})}
+	r.inFlight = flight
+	r.mu.Unlock()
+
+	ip, reason := r.probePublicIPv4(ctx)
+
+	r.mu.Lock()
+	flight.ip = ip
+	flight.reason = reason
+	close(flight.done)
+	r.inFlight = nil
+	r.mu.Unlock()
+	return ip, reason
+}
+
 // Resolve returns a verified public IPv4 ONLY when the host has no direct global public IPv4
 // on non-virtual interfaces and holds at least one private/CGNAT IPv4 (1:1 NAT candidate).
+// Preserves lastValidIP across transient external probe failures while the host NIC fingerprint is unchanged.
 func (r *autoNATUDPRelayResolver) Resolve(ctx context.Context) string {
 	ifaces, err := r.listInterfaces()
 	if err != nil {
@@ -449,6 +682,9 @@ func (r *autoNATUDPRelayResolver) Resolve(ctx context.Context) string {
 	}
 	cls := classifyHostInterfaces(ifaces)
 	if cls.HasGlobalPublicIPv4 || !cls.HasPrivateIPv4 {
+		r.mu.Lock()
+		r.clearNATStateLocked()
+		r.mu.Unlock()
 		return ""
 	}
 
@@ -459,89 +695,343 @@ func (r *autoNATUDPRelayResolver) Resolve(ctx context.Context) string {
 		r.mu.Unlock()
 		return ip
 	}
-	if r.inFlight != nil {
-		flight := r.inFlight
-		r.mu.Unlock()
-		<-flight.done
-		return flight.ip
+	// If host NIC fingerprint changed, do not carry over a stale lastValidIP from another interface state.
+	if r.lastValidFingerprint != "" && r.lastValidFingerprint != cls.Fingerprint {
+		r.lastValidIP = ""
+		r.lastValidFingerprint = ""
+		r.pendingIP = ""
+		r.pendingFingerprint = ""
 	}
-	flight := &autoNATRelayInFlight{done: make(chan struct{})}
-	r.inFlight = flight
 	r.mu.Unlock()
 
-	ip, reason := r.probePublicIPv4(ctx)
-
-	ttl := r.positiveTTL
-	if ip == "" {
-		ttl = r.negativeTTL
-		logger.Warningf("auto NAT SOCKS UDP relay: skipped automatic public IPv4 injection (%s); keeping native Xray behavior", reason)
-	} else {
-		logger.Infof("auto NAT SOCKS UDP relay: resolved public IPv4 %s (%s)", ip, reason)
-	}
-
+	ip, reason := r.runSingleFlightProbe(ctx)
 	finishTime := r.now()
+
 	r.mu.Lock()
-	r.cache = autoNATRelayCacheEntry{
-		ip:          ip,
-		fingerprint: cls.Fingerprint,
-		expiresAt:   finishTime.Add(ttl),
+	defer r.mu.Unlock()
+	r.lastCheckedFP = cls.Fingerprint
+
+	if ip != "" {
+		r.consecutiveFailures = 0
+		r.lastWarnReason = ""
+		r.lastWarnAt = time.Time{}
+		r.pendingIP = ""
+		r.pendingFingerprint = ""
+		r.lastValidIP = ip
+		r.lastValidFingerprint = cls.Fingerprint
+		r.cache = autoNATRelayCacheEntry{
+			ip:          ip,
+			fingerprint: cls.Fingerprint,
+			expiresAt:   finishTime.Add(r.positiveTTL),
+		}
+		r.nextCheckAt = finishTime.Add(r.positiveTTL)
+		logger.Infof("auto NAT SOCKS UDP relay: resolved public IPv4 %s (%s)", ip, reason)
+		return ip
 	}
-	flight.ip = ip
-	close(flight.done)
-	r.inFlight = nil
+
+	// Probe failed: protect lastValidIP if NIC fingerprint has not changed!
+	r.consecutiveFailures++
+	backoff := r.currentFailureBackoffLocked()
+	preserved := ""
+	if r.lastValidIP != "" && r.lastValidFingerprint == cls.Fingerprint {
+		preserved = r.lastValidIP
+	}
+	r.maybeLogFailureLocked(finishTime, reason, preserved)
+	r.cache = autoNATRelayCacheEntry{
+		ip:          preserved,
+		fingerprint: cls.Fingerprint,
+		expiresAt:   finishTime.Add(backoff),
+	}
+	r.nextCheckAt = finishTime.Add(backoff)
+	return preserved
+}
+
+func (r *autoNATUDPRelayResolver) clearNATStateLocked() {
+	r.cache = autoNATRelayCacheEntry{}
+	r.lastValidIP = ""
+	r.lastValidFingerprint = ""
+	r.pendingIP = ""
+	r.pendingFingerprint = ""
+	r.consecutiveFailures = 0
+	r.nextCheckAt = time.Time{}
+	r.lastCheckedFP = ""
+	r.lastWarnReason = ""
+	r.lastWarnAt = time.Time{}
+}
+
+func (r *autoNATUDPRelayResolver) recordAppliedState(eligible bool, ip string) {
+	r.mu.Lock()
+	r.appliedEligible = eligible
+	r.appliedIP = ip
+	if !eligible {
+		r.pendingIP = ""
+		r.pendingFingerprint = ""
+		r.consecutiveFailures = 0
+		r.nextCheckAt = time.Time{}
+	}
+	r.mu.Unlock()
+}
+
+// CheckAndRefresh runs on a low-frequency periodic tick to provide:
+// 1. Automatic recovery after boot-offline / DNS outage / temporary probe failure (bounded backoff 30s..5m).
+// 2. Automatic unattended detection of NAT public IP changes (A -> B) with 2-check hysteresis confirmation.
+// 3. Last-valid-address protection during temporary third-party probe outages (0 unnecessary restarts).
+// 4. Zero network probes when no eligible auto-NAT SOCKS/Mixed inbound exists or host has a public IPv4 NIC.
+func (r *autoNATUDPRelayResolver) CheckAndRefresh(ctx context.Context, hasEligibleFn func() (bool, error), triggerRestartFn func()) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	eligible, err := hasEligibleFn()
+	if err != nil || !eligible {
+		r.mu.Lock()
+		r.appliedEligible = false
+		r.appliedIP = ""
+		r.pendingIP = ""
+		r.pendingFingerprint = ""
+		r.consecutiveFailures = 0
+		r.nextCheckAt = time.Time{}
+		r.mu.Unlock()
+		return false
+	}
+
+	ifaces, err := r.listInterfaces()
+	if err != nil {
+		return false
+	}
+	cls := classifyHostInterfaces(ifaces)
+	if cls.HasGlobalPublicIPv4 || !cls.HasPrivateIPv4 {
+		r.mu.Lock()
+		hadInjected := r.appliedIP != ""
+		r.clearNATStateLocked()
+		r.mu.Unlock()
+		if hadInjected {
+			stillEligible, chkErr := hasEligibleFn()
+			if chkErr == nil && stillEligible && triggerRestartFn != nil {
+				triggerRestartFn()
+				return true
+			}
+		}
+		return false
+	}
+
+	now := r.now()
+	r.mu.Lock()
+	fpChanged := r.lastCheckedFP != "" && r.lastCheckedFP != cls.Fingerprint
+	if !fpChanged && !r.nextCheckAt.IsZero() && now.Before(r.nextCheckAt) {
+		r.mu.Unlock()
+		return false
+	}
+	if fpChanged && r.lastValidFingerprint != "" && r.lastValidFingerprint != cls.Fingerprint {
+		r.lastValidIP = ""
+		r.lastValidFingerprint = ""
+		r.pendingIP = ""
+		r.pendingFingerprint = ""
+	}
 	r.mu.Unlock()
 
-	return ip
+	ip, reason := r.runSingleFlightProbe(ctx)
+	if ctx.Err() != nil {
+		return false
+	}
+	finishTime := r.now()
+
+	shouldRestart := false
+	r.mu.Lock()
+	r.lastCheckedFP = cls.Fingerprint
+
+	if ip == "" {
+		// Transient failure: protect lastValidIP if NIC fingerprint unchanged!
+		r.consecutiveFailures++
+		backoff := r.currentFailureBackoffLocked()
+		r.pendingIP = ""
+		r.pendingFingerprint = ""
+		preserved := ""
+		if r.lastValidIP != "" && r.lastValidFingerprint == cls.Fingerprint {
+			preserved = r.lastValidIP
+		}
+		r.maybeLogFailureLocked(finishTime, reason, preserved)
+		r.cache = autoNATRelayCacheEntry{
+			ip:          preserved,
+			fingerprint: cls.Fingerprint,
+			expiresAt:   finishTime.Add(backoff),
+		}
+		r.nextCheckAt = finishTime.Add(backoff)
+		if fpChanged && preserved == "" && r.appliedIP != "" {
+			shouldRestart = true
+		}
+		r.mu.Unlock()
+		if shouldRestart {
+			if stillEligible, chkErr := hasEligibleFn(); chkErr == nil && stillEligible && triggerRestartFn != nil {
+				triggerRestartFn()
+				return true
+			}
+		}
+		return false
+	}
+
+	// Probe succeeded with 2-source consensus IP!
+	r.consecutiveFailures = 0
+	r.lastWarnReason = ""
+	r.lastWarnAt = time.Time{}
+
+	switch {
+	case r.lastValidIP == "" || r.lastValidFingerprint != cls.Fingerprint:
+		// Cold / post-outage automatic recovery (or fresh NIC fingerprint): promote immediately!
+		r.lastValidIP = ip
+		r.lastValidFingerprint = cls.Fingerprint
+		r.pendingIP = ""
+		r.pendingFingerprint = ""
+		r.cache = autoNATRelayCacheEntry{
+			ip:          ip,
+			fingerprint: cls.Fingerprint,
+			expiresAt:   finishTime.Add(r.positiveTTL),
+		}
+		r.nextCheckAt = finishTime.Add(r.positiveTTL)
+		if r.appliedIP != ip {
+			shouldRestart = true
+			logger.Infof("auto NAT SOCKS UDP relay: automatically recovered public IPv4 %s (%s); scheduling config apply", ip, reason)
+		}
+
+	case ip == r.lastValidIP:
+		// Steady state unchanged: refresh cache & clear any pending flip, 0 restarts!
+		r.pendingIP = ""
+		r.pendingFingerprint = ""
+		r.cache = autoNATRelayCacheEntry{
+			ip:          ip,
+			fingerprint: cls.Fingerprint,
+			expiresAt:   finishTime.Add(r.positiveTTL),
+		}
+		r.nextCheckAt = finishTime.Add(r.positiveTTL)
+		if r.appliedIP != ip {
+			shouldRestart = true
+		}
+
+	default:
+		// Candidate public IP change (A -> B): require 2 consecutive consensus confirmations!
+		if r.pendingIP == ip && r.pendingFingerprint == cls.Fingerprint {
+			oldIP := r.lastValidIP
+			r.lastValidIP = ip
+			r.lastValidFingerprint = cls.Fingerprint
+			r.pendingIP = ""
+			r.pendingFingerprint = ""
+			r.cache = autoNATRelayCacheEntry{
+				ip:          ip,
+				fingerprint: cls.Fingerprint,
+				expiresAt:   finishTime.Add(r.positiveTTL),
+			}
+			r.nextCheckAt = finishTime.Add(r.positiveTTL)
+			if r.appliedIP != ip {
+				shouldRestart = true
+				logger.Infof("auto NAT SOCKS UDP relay: confirmed public IPv4 change %s -> %s (%s); scheduling config apply", oldIP, ip, reason)
+			}
+		} else {
+			r.pendingIP = ip
+			r.pendingFingerprint = cls.Fingerprint
+			// Keep serving lastValidIP until confirmation succeeds!
+			r.cache = autoNATRelayCacheEntry{
+				ip:          r.lastValidIP,
+				fingerprint: cls.Fingerprint,
+				expiresAt:   finishTime.Add(r.positiveTTL),
+			}
+			r.nextCheckAt = finishTime.Add(r.confirmDelay)
+			logger.Infof("auto NAT SOCKS UDP relay: detected candidate public IPv4 change %s -> %s; awaiting confirmation in %s", r.lastValidIP, ip, r.confirmDelay)
+		}
+	}
+	r.mu.Unlock()
+
+	if shouldRestart {
+		// Re-check latest DB state before scheduling restart so concurrent user edits/deletes always win!
+		stillEligible, chkErr := hasEligibleFn()
+		if chkErr == nil && stillEligible && triggerRestartFn != nil {
+			triggerRestartFn()
+			return true
+		}
+	}
+	return false
 }
 
 func (r *autoNATUDPRelayResolver) ResetCache() {
 	r.mu.Lock()
-	r.cache = autoNATRelayCacheEntry{}
+	r.clearNATStateLocked()
+	r.appliedIP = ""
+	r.appliedEligible = false
 	r.mu.Unlock()
 }
 
-func injectRuntimeSocksRelayIP(settingsJSON []byte, relayIP string) ([]byte, bool) {
-	if strings.TrimSpace(relayIP) == "" || len(settingsJSON) == 0 {
-		return settingsJSON, false
+func injectRuntimeSocksRelayIP(rawSettings []byte, relayIP string) ([]byte, bool) {
+	if relayIP == "" || len(rawSettings) == 0 {
+		return rawSettings, false
 	}
 	var m map[string]interface{}
-	if err := json.Unmarshal(settingsJSON, &m); err != nil {
-		return settingsJSON, false
+	if err := json.Unmarshal(rawSettings, &m); err != nil || m == nil {
+		return rawSettings, false
 	}
 	if !normalizeSocksUDPValue(m["udp"]) {
-		return settingsJSON, false
+		return rawSettings, false
 	}
 	if existing, ok := m["ip"].(string); ok && strings.TrimSpace(existing) != "" {
-		return settingsJSON, false
+		return rawSettings, false
 	}
 	m["ip"] = relayIP
 	encoded, err := json.Marshal(m)
 	if err != nil {
-		return settingsJSON, false
+		return rawSettings, false
 	}
 	return encoded, true
 }
 
+// applyRuntimeSocksNatRelayIP mutates only the in-memory runtime xray.InboundConfig slices.
+// It NEVER writes back to SQLite so x-ui.db remains pure and portable across servers.
 func applyAutoNATUDPRelayToConfigs(ctx context.Context, resolver *autoNATUDPRelayResolver, inbounds []*model.Inbound, configs []xray.InboundConfig) {
-	if resolver == nil || len(inbounds) == 0 || len(inbounds) != len(configs) {
+	if resolver == nil {
+		resolver = defaultAutoNATRelayResolver
+	}
+	if len(inbounds) == 0 || len(configs) == 0 {
+		resolver.recordAppliedState(false, "")
 		return
 	}
 	eligibleIndices := make([]int, 0)
-	for i, ib := range inbounds {
-		if isEligibleForAutoNATUDPRelay(ib) {
+	for i := 0; i < len(inbounds) && i < len(configs); i++ {
+		if isEligibleForAutoNATUDPRelay(inbounds[i]) {
 			eligibleIndices = append(eligibleIndices, i)
 		}
 	}
 	if len(eligibleIndices) == 0 {
+		resolver.recordAppliedState(false, "")
 		return
 	}
-	resolvedIP := resolver.Resolve(ctx)
-	if resolvedIP == "" {
+	relayIP := resolver.Resolve(ctx)
+	resolver.recordAppliedState(true, relayIP)
+	if relayIP == "" {
 		return
 	}
 	for _, idx := range eligibleIndices {
-		if updated, ok := injectRuntimeSocksRelayIP([]byte(configs[idx].Settings), resolvedIP); ok {
+		if updated, ok := injectRuntimeSocksRelayIP(configs[idx].Settings, relayIP); ok {
 			configs[idx].Settings = updated
 		}
 	}
+}
+
+// CheckAutoNATUDPRelay is invoked periodically by the unified panel cron job.
+func CheckAutoNATUDPRelay(ctx context.Context) bool {
+	inboundSvc := InboundService{}
+	xraySvc := XrayService{}
+	return defaultAutoNATRelayResolver.CheckAndRefresh(
+		ctx,
+		func() (bool, error) {
+			inbounds, err := inboundSvc.GetAllInbounds()
+			if err != nil {
+				return false, err
+			}
+			for _, ib := range inbounds {
+				if isEligibleForAutoNATUDPRelay(ib) {
+					return true, nil
+				}
+			}
+			return false, nil
+		},
+		func() {
+			xraySvc.SetToNeedRestart()
+		},
+	)
 }
